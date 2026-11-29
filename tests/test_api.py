@@ -100,6 +100,14 @@ class TestSignIn:
         assert contact.customer.last_request.headers["session"] == "sess"
         assert contact.customer.last_request.qs == {"fetchaccounts": ["true"]}
 
+    def test_token_and_session_are_not_in_the_repr(self, client, contact):
+        contact.mock.post(LOGIN, json={"token": "t0ken-xyz"})
+        contact.mock.post(REFRESH, json={"session": "s3ssion-xyz"})
+        text = repr(client.sign_in())
+        assert "t0ken-xyz" not in text
+        assert "s3ssion-xyz" not in text
+        assert "account_id='1'" in text
+
     def test_records_when_the_token_was_issued(self, client, contact):
         before = time.monotonic()
         session = client.sign_in()

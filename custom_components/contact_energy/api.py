@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 import logging
 import threading
@@ -61,10 +61,11 @@ class NoAccount(ContactEnergyError):
 class Session:
     """Everything a signed-in client knows about the login."""
 
-    token: str
+    # Kept out of repr so a logged or printed Session can't leak them.
+    token: str = field(repr=False)
     # time.monotonic() when the token was issued
     issued_at: float
-    session: str
+    session: str = field(repr=False)
     account_id: str
     electricity_contract: str
     gas_contract: str | None
