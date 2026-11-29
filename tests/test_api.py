@@ -1,6 +1,6 @@
 """Tests for ContactEnergyClient, with Contact's API mocked by requests-mock."""
 
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from datetime import date
 import threading
 import time
@@ -9,6 +9,7 @@ import pytest
 import requests
 
 from custom_components.contact_energy.api import (
+    API_KEYS,
     TOKEN_JUST_ISSUED,
     TOKEN_MAX_AGE,
     URL_BASE,
@@ -739,3 +740,135 @@ class TestContractDetection:
 
         assert contact.sign_ins() == 2
         assert (a.call_count, b.call_count) == (1, 1)
+
+
+# ---------------------------------------------------------------------------
+# API key fallback: the gateway answers 403 for a key it no longer accepts
+# ---------------------------------------------------------------------------
+
+
+def keys_sent(contact, path="/login/v2"):
+    return [
+        r.headers["x-api-key"] for r in contact.mock.request_history if r.path == path
+    ]
+
+
+class TestApiKeyFallback:
+    def test_starts_with_the_first_key(self, client, contact):
+        client.sign_in()
+        assert keys_sent(contact) == [API_KEYS[0]]
+
+    def test_403_then_401_is_a_refused_password(self, client, contact):
+        contact.mock.post(LOGIN, [{"status_code": 403}, {"status_code": 401}])
+        with pytest.raises(InvalidAuth):
+            client.sign_in()
+        assert keys_sent(contact) == list(API_KEYS)
+
+    def test_403_then_200_keeps_using_the_second_key(self, client, contact):
+        contact.mock.post(LOGIN, [{"status_code": 403}, {"json": {"token": "tok"}}])
+        usage = contact.mock.post(usage_url(2), json=[])
+
+        client.fetch_hourly_usage(date(2026, 5, 1))
+        client.sign_in()
+
+        assert keys_sent(contact) == [API_KEYS[0], API_KEYS[1], API_KEYS[1]]
+        assert contact.refresh.last_request.headers["x-api-key"] == API_KEYS[1]
+        assert contact.customer.last_request.headers["x-api-key"] == API_KEYS[1]
+        assert usage.last_request.headers["x-api-key"] == API_KEYS[1]
+
+    def test_403_with_both_keys_is_cannot_connect(self, client, contact):
+        contact.mock.post(LOGIN, status_code=403)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+        assert keys_sent(contact) == list(API_KEYS)
+        # Not a refused password: a later sign-in is still sent.
+        contact.mock.post(LOGIN, json={"token": "tok"})
+        assert client.sign_in().token == "tok"
+
+    def test_other_failures_do_not_switch_keys(self, client, contact):
+        contact.mock.post(LOGIN, status_code=503)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+        assert keys_sent(contact) == [API_KEYS[0]]
+
+
+# ---------------------------------------------------------------------------
+# Data minimisation: only account and contract IDs are kept
+# ---------------------------------------------------------------------------
+
+ADDRESS = "1 Example Street"
+
+
+def everything_reachable(obj, seen=None):
+    """Yield obj and every value reachable from it through attributes and containers."""
+    seen = set() if seen is None else seen
+    if id(obj) in seen:
+        return
+    seen.add(id(obj))
+    yield obj
+    if isinstance(obj, dict):
+        children = [*obj.keys(), *obj.values()]
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        children = list(obj)
+    elif is_dataclass(obj):
+        children = [getattr(obj, f.name) for f in fields(obj)]
+    elif hasattr(obj, "__dict__") and not isinstance(obj, type):
+        children = list(vars(obj).values())
+    else:
+        children = []
+    for child in children:
+        yield from everything_reachable(child, seen)
+
+
+class TestDataMinimisation:
+    CUSTOMER = {
+        "id": "bp-1",
+        "firstName": "Test",
+        "accounts": [
+            {
+                "id": 1,
+                "nickname": "Home",
+                "address": ADDRESS,
+                "premiseId": "premise-77",
+                "contracts": [
+                    {"contractId": 2, "premiseId": "premise-77", "address": ADDRESS}
+                ],
+            }
+        ],
+    }
+
+    def test_the_address_is_not_kept_or_logged(self, client, contact, caplog):
+        caplog.set_level("DEBUG")
+        contact.mock.get(CUSTOMER, json=self.CUSTOMER)
+        contact.mock.post(usage_url(2), json=[])
+
+        client.sign_in()
+        client.fetch_hourly_usage(date(2026, 5, 1))
+
+        for value in everything_reachable(client):
+            if isinstance(value, str):
+                assert ADDRESS not in value
+                assert "premise-77" not in value
+                assert value != "Home"
+        assert ADDRESS not in repr(client.session)
+        for record in caplog.records:
+            assert ADDRESS not in record.getMessage()
+            assert "premise-77" not in record.getMessage()
+
+    def test_a_failed_lookup_does_not_carry_the_response(self, client, contact, caplog):
+        caplog.set_level("DEBUG")
+        body = {"accounts": [{"id": 1, "address": ADDRESS, "contracts": []}]}
+        contact.mock.get(CUSTOMER, json=body)
+
+        with pytest.raises(NoAccount) as err:
+            client.sign_in()
+
+        assert err.value.args == ()
+        assert err.value.__cause__ is None
+        assert ADDRESS not in caplog.text
+
+    def test_accounts_endpoint_is_never_called(self, client, contact):
+        contact.mock.post(usage_url(2), json=[])
+        client.sign_in()
+        client.fetch_hourly_usage(date(2026, 5, 1))
+        assert not [r for r in contact.mock.request_history if "/accounts" in r.path]

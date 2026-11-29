@@ -17,9 +17,16 @@ _LOGGER = logging.getLogger(__name__)
 
 URL_BASE = "https://api.contact-digital-prod.net"
 
-# Shared platform key extracted from myaccount.contact.co.nz — public, not a user secret,
-# but may be rotated by Contact Energy without notice.
-CONTACT_ENERGY_API_KEY = "z840P4lQCH9TqcjC9L2pP157DZcZJMcr5tVQCvyx"
+# The web app's API gateway key: the x-api-key in myaccount.contact.co.nz's
+# main.<hash>.esm.js. Every visitor's browser gets it, so it isn't a user
+# secret, but Contact can rotate it. The gateway currently accepts both; the
+# second comes from the contact-energy-nz package. A client starts with the
+# first and switches for good if the gateway rejects it (HTTP 403).
+API_KEYS = (
+    "z840P4lQCH9TqcjC9L2pP157DZcZJMcr5tVQCvyx",
+    "kbIthASA7e1M3NmpMdGrn2Yqe0yHcCjL4QNPSUij",
+)
+CONTACT_ENERGY_API_KEY = API_KEYS[0]
 
 _TIMEOUT = (10, 30)
 
@@ -80,6 +87,7 @@ class ContactEnergyClient:
         # the Contact account, so this client never tries again; Home
         # Assistant creates a new client after the user re-enters it.
         self._credentials_refused = False
+        self._api_key = API_KEYS[0]
         self._lock = threading.Lock()
 
     @property
@@ -159,17 +167,24 @@ class ContactEnergyClient:
         return self._session
 
     def _request_token(self) -> str:
-        try:
-            response = requests.post(
-                f"{URL_BASE}/login/v2",
-                json={"username": self._email, "password": self._password},
-                headers={"x-api-key": CONTACT_ENERGY_API_KEY},
-                timeout=_TIMEOUT,
-            )
-        except requests.RequestException as err:
-            # Only the exception type is logged: its text can include the request URL.
-            _LOGGER.error("Failed to sign in: %s", type(err).__name__)
-            raise CannotConnect from None
+        others = [k for k in API_KEYS if k != self._api_key]
+        for key in (self._api_key, *others[:1]):
+            try:
+                response = requests.post(
+                    f"{URL_BASE}/login/v2",
+                    json={"username": self._email, "password": self._password},
+                    headers={"x-api-key": key},
+                    timeout=_TIMEOUT,
+                )
+            except requests.RequestException as err:
+                # Only the exception type is logged: its text can include the URL.
+                _LOGGER.error("Failed to sign in: %s", type(err).__name__)
+                raise CannotConnect from None
+            if response.status_code != requests.codes.forbidden:
+                # The gateway accepted this key; keep using it.
+                self._api_key = key
+                break
+            _LOGGER.warning("Contact Energy's API rejected the API key; trying another")
         # Contact answers a wrong email or password with 401. Anything else
         # (400, 403 from its gateway, 429, 5xx) says nothing about the password.
         if response.status_code == requests.codes.unauthorized:
@@ -195,7 +210,7 @@ class ContactEnergyClient:
             response = requests.post(
                 f"{URL_BASE}/login/v2/refresh",
                 json={"username": self._email, "password": self._password},
-                headers={"x-api-key": CONTACT_ENERGY_API_KEY},
+                headers={"x-api-key": self._api_key},
                 timeout=_TIMEOUT,
             )
         except requests.RequestException as err:
@@ -219,7 +234,7 @@ class ContactEnergyClient:
         try:
             response = requests.get(
                 f"{URL_BASE}/customer/v2?{urlencode({'fetchAccounts': 'true'})}",
-                headers={"x-api-key": CONTACT_ENERGY_API_KEY, "session": session_id},
+                headers={"x-api-key": self._api_key, "session": session_id},
                 timeout=_TIMEOUT,
             )
         except requests.RequestException as err:
@@ -378,8 +393,8 @@ class ContactEnergyClient:
             )
             raise CannotConnect from None
 
-    @staticmethod
     def _post_usage(
+        self,
         token: str,
         account_id: str,
         contract_id: str,
@@ -393,7 +408,7 @@ class ContactEnergyClient:
         )
         return requests.post(
             f"{URL_BASE}/usage/v2/{quote(contract_id, safe='')}?{query}",
-            headers={"x-api-key": CONTACT_ENERGY_API_KEY, "authorization": token},
+            headers={"x-api-key": self._api_key, "authorization": token},
             timeout=_TIMEOUT,
         )
 
