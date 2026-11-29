@@ -119,7 +119,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 await self.hass.async_add_executor_job(self.client.ensure_signed_in)
                 await self._async_refresh_electricity(min(self.usage_days, RECENT_DAYS))
                 if self.enable_gas:
-                    await self._async_refresh_gas()
+                    await self._async_refresh_gas_or_warn()
             except InvalidAuth as err:
                 raise ConfigEntryAuthFailed(
                     "Contact Energy refused the email address or password"
@@ -236,6 +236,20 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             "energy",
             offpeak,
         )
+
+    async def _async_refresh_gas_or_warn(self) -> None:
+        """Refresh gas, logging a failure instead of failing the whole update.
+
+        Electricity has already been written by then, and a gas problem must
+        not stop the integration loading at startup. A refused password still
+        propagates, so Home Assistant asks the user to sign in again.
+        """
+        try:
+            await self._async_refresh_gas()
+        except CannotConnect, NoAccount:
+            _LOGGER.warning(
+                "Couldn't fetch gas usage; it will be tried again at the next update"
+            )
 
     async def _async_refresh_gas(self) -> None:
         """Rewrite the last 24 months of gas usage, and its cost if a price is set."""

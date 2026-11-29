@@ -302,7 +302,7 @@ class TestErrors:
             )._async_update_data()
 
     @pytest.mark.parametrize("error", [CannotConnect(), NoAccount()])
-    @pytest.mark.parametrize("where", ["sign_in", TODAY - timedelta(days=1), "gas"])
+    @pytest.mark.parametrize("where", ["sign_in", TODAY - timedelta(days=1)])
     async def test_other_failures_are_update_failed(self, hass, error, where):
         client = FakeClient(gas=True)
         client.errors[where] = error
@@ -310,6 +310,23 @@ class TestErrors:
             await make_coordinator(
                 hass, client, usage_days=1, enable_gas=True
             )._async_update_data()
+
+    @pytest.mark.usefixtures("nz")
+    @pytest.mark.parametrize("error", [CannotConnect(), NoAccount()])
+    async def test_gas_failure_is_logged_and_electricity_still_written(
+        self, hass, error, caplog
+    ):
+        client = FakeClient(gas=True)
+        yesterday = TODAY - timedelta(days=1)
+        client.hourly = {yesterday: [hour_point(yesterday, 0, "1.5", dollars="0.40")]}
+        client.errors["gas"] = error
+        await make_coordinator(
+            hass, client, usage_days=1, enable_gas=True
+        )._async_update_data()
+        assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == (
+            pytest.approx([1.5])
+        )
+        assert "Couldn't fetch gas usage" in caplog.text
 
     async def test_auth_failure_starts_reauth_from_a_scheduled_refresh(self, hass):
         client = FakeClient()
