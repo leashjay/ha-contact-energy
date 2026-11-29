@@ -9,8 +9,16 @@ from pathlib import Path
 
 import requests
 
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from custom_components.contact_energy.api import (  # noqa: E402
+    CONTACT_ENERGY_API_KEY,
+    URL_BASE,
+)
+
 # Load .env from repo root if present
-env_file = Path(__file__).parent.parent / ".env"
+env_file = REPO / ".env"
 if env_file.exists():
     for line in env_file.read_text().splitlines():
         line = line.strip()
@@ -28,9 +36,7 @@ if not EMAIL or not PASSWORD:
     )
     sys.exit(1)
 
-URL_BASE = "https://api.contact-digital-prod.net"
-API_KEY = "z840P4lQCH9TqcjC9L2pP157DZcZJMcr5tVQCvyx"
-HEADERS_BASE = {"x-api-key": API_KEY}
+HEADERS_BASE = {"x-api-key": CONTACT_ENERGY_API_KEY}
 
 
 def step(label):

@@ -31,7 +31,11 @@ if env_file.exists():
             key, _, value = line.partition("=")
             os.environ.setdefault(key.strip(), value.strip().strip('"'))
 
-from custom_components.contact_energy.api import ContactEnergyApi  # noqa: E402
+from custom_components.contact_energy.api import (  # noqa: E402
+    ContactEnergyClient,
+    ContactEnergyError,
+    InvalidAuth,
+)
 
 
 def main():
@@ -72,12 +76,17 @@ def main():
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    api = ContactEnergyApi(email, password)
+    client = ContactEnergyClient(email, password)
     print(f"Logging in as {email}...")
-    if not api.login():
-        print("Login failed", file=sys.stderr)
+    try:
+        session = client.sign_in()
+    except ContactEnergyError as err:
+        print(f"Login failed: {type(err).__name__}", file=sys.stderr)
         sys.exit(1)
-    print(f"Logged in. Account: {api._accountId}  Contract: {api._contractId}")
+    print(
+        f"Logged in. Account: {session.account_id}  "
+        f"Contract: {session.electricity_contract}"
+    )
 
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
@@ -90,18 +99,22 @@ def main():
             skipped += 1
             continue
 
-        resp = api.get_usage(day.year, day.month, day.day)
-
-        if resp is False:
+        try:
+            resp = client.fetch_hourly_usage(day.date())
+        except InvalidAuth:
+            print("Contact Energy refused the password; stopping", file=sys.stderr)
+            sys.exit(1)
+        except ContactEnergyError as err:
             errors += 1
-            out_file.write_text(json.dumps({"error": "http_error"}, indent=2))
-            print(f"{day.date()}: HTTP error")
-        elif not resp:
-            empty += 1
-            out_file.write_text(json.dumps([], indent=2))
+            out_file.write_text(json.dumps({"error": type(err).__name__}, indent=2))
+            print(f"{day.date()}: {type(err).__name__}")
         else:
-            saved += 1
-            out_file.write_text(json.dumps(resp, indent=2, default=str))
+            if resp:
+                saved += 1
+                out_file.write_text(json.dumps(resp, indent=2, default=str))
+            else:
+                empty += 1
+                out_file.write_text(json.dumps([], indent=2))
 
         if (i + 1) % 30 == 0:
             print(f"...{i + 1}/{args.days} days processed")
