@@ -18,13 +18,16 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 from custom_components.contact_energy.const import (
     DOLLAR_STATISTIC_ID,
     KWH_STATISTIC_ID,
+    MAX_USAGE_DAYS,
     OFFPEAK_KWH_STATISTIC_ID,
 )
 from custom_components.contact_energy.statistics import (
     BASELINE_LOOKBACK,
+    LONG_LOOKBACK,
     GasPoint,
     HourlyPoint,
     async_baseline_sums,
+    async_last_recorded_before,
     async_publish,
     async_recorded_between,
     cumulative,
@@ -330,13 +333,16 @@ class TestRecorder:
         }
 
     async def test_baseline_lookback_is_bounded(self, hass):
-        """Reading the whole history on every refresh would get slower every year."""
+        """Reading the whole history on every refresh would get slower every
+        year: one 60-day query when it finds the total."""
+        rows = {KWH_STATISTIC_ID: [{"start": 0.0, "sum": 3.0}]}
         with patch(
             "custom_components.contact_energy.statistics.statistics_during_period",
-            return_value={},
+            return_value=rows,
         ) as during:
             await async_baseline_sums(hass, {KWH_STATISTIC_ID}, HOUR0)
 
+        during.assert_called_once()
         _, start, end, ids, period, units, types = during.call_args.args
         assert (start, end) == (HOUR0 - BASELINE_LOOKBACK, HOUR0)
         assert timedelta(days=60) == BASELINE_LOOKBACK
@@ -346,6 +352,44 @@ class TestRecorder:
             None,
             {"sum"},
         )
+
+    async def test_looks_further_back_only_for_what_is_missing(self, hass):
+        def during(hass, start, end, ids, *args):
+            if end - start == BASELINE_LOOKBACK:
+                return {KWH_STATISTIC_ID: [{"start": 0.0, "sum": 3.0}]}
+            return {}
+
+        with patch(
+            "custom_components.contact_energy.statistics.statistics_during_period",
+            side_effect=during,
+        ) as mock:
+            baselines = await async_baseline_sums(
+                hass, {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID}, HOUR0
+            )
+
+        assert baselines == {KWH_STATISTIC_ID: 3.0, DOLLAR_STATISTIC_ID: 0.0}
+        second = mock.call_args_list[1].args
+        assert (second[1], second[3]) == (HOUR0 - LONG_LOOKBACK, {DOLLAR_STATISTIC_ID})
+        assert timedelta(days=MAX_USAGE_DAYS) < LONG_LOOKBACK
+
+    async def test_baseline_after_a_long_outage(self, hass):
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0 - timedelta(days=200), 42.0)])
+        assert await async_baseline_sums(hass, {KWH_STATISTIC_ID}, HOUR0) == {
+            KWH_STATISTIC_ID: 42.0
+        }
+
+    async def test_last_recorded_before(self, hass):
+        assert await async_last_recorded_before(hass, KWH_STATISTIC_ID, HOUR0) is None
+        for age in (timedelta(days=300), timedelta(days=30), timedelta(hours=1)):
+            await write(hass, KWH_STATISTIC_ID, [(HOUR0 - age, 1.0)])
+            assert (
+                await async_last_recorded_before(hass, KWH_STATISTIC_ID, HOUR0)
+                == HOUR0 - age
+            )
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0, 2.0)])
+        assert await async_last_recorded_before(
+            hass, KWH_STATISTIC_ID, HOUR0
+        ) == HOUR0 - timedelta(hours=1)
 
     async def test_baseline_ignores_rows_without_a_sum(self, hass):
         rows = {

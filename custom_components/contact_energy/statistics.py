@@ -19,11 +19,13 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.util import dt as dt_util
 
 from .const import (
     DOLLAR_STATISTIC_ID,
     DOMAIN,
     KWH_STATISTIC_ID,
+    MAX_USAGE_DAYS,
     OFFPEAK_KWH_STATISTIC_ID,
 )
 
@@ -35,6 +37,9 @@ DEFAULT_CURRENCY = "NZD"
 # How far back to look for the running total that a refresh continues from.
 # (Reading the whole history on every poll would get slower every year.)
 BASELINE_LOOKBACK = timedelta(days=60)
+# Used only when nothing is found in BASELINE_LOOKBACK: covers the longest
+# history the integration loads, with a margin.
+LONG_LOOKBACK = timedelta(days=MAX_USAGE_DAYS + 30)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,30 +179,68 @@ def async_publish(
     )
 
 
-async def async_baseline_sums(
-    hass: HomeAssistant, statistic_ids: set[str], window_start: datetime
-) -> dict[str, float]:
-    """Return each statistic's running total recorded just before window_start.
-
-    A refresh rewrites only the hours in its window, so it continues from
-    this total instead of restarting at zero, which would corrupt
-    everything recorded before the window. 0 when nothing was recorded.
-    """
+async def _async_sums_before(
+    hass: HomeAssistant, statistic_ids: set[str], before: datetime, lookback: timedelta
+) -> dict[str, list[tuple[float, float]]]:
+    """Return (start timestamp, sum) rows recorded in the lookback before `before`."""
     rows = await get_recorder_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
-        window_start - BASELINE_LOOKBACK,
-        window_start,
+        before - lookback,
+        before,
         statistic_ids,
         "hour",
         None,
         {"sum"},
     )
-    baselines = {}
-    for statistic_id in statistic_ids:
-        stored = [r for r in rows.get(statistic_id, []) if r.get("sum") is not None]
-        baselines[statistic_id] = float(stored[-1]["sum"]) if stored else 0.0
+    return {
+        statistic_id: [
+            (r["start"], r["sum"])
+            for r in rows.get(statistic_id, [])
+            if r.get("sum") is not None
+        ]
+        for statistic_id in statistic_ids
+    }
+
+
+async def async_baseline_sums(
+    hass: HomeAssistant, statistic_ids: set[str], before: datetime
+) -> dict[str, float]:
+    """Return each statistic's running total recorded just before `before`.
+
+    A refresh rewrites only the hours from `before` on, so it continues from
+    this total instead of restarting at zero, which would corrupt
+    everything recorded earlier. The usual lookback is short (reading the
+    whole history every refresh would get slower every year); after a long
+    outage it looks further back, so the totals don't drop to zero. 0 when
+    nothing was recorded.
+    """
+    baselines: dict[str, float] = {}
+    missing = set(statistic_ids)
+    for lookback in (BASELINE_LOOKBACK, LONG_LOOKBACK):
+        if not missing:
+            break
+        found = await _async_sums_before(hass, set(missing), before, lookback)
+        for statistic_id, rows in found.items():
+            if rows:
+                baselines[statistic_id] = float(rows[-1][1])
+                missing.discard(statistic_id)
+    for statistic_id in missing:
+        baselines[statistic_id] = 0.0
     return baselines
+
+
+async def async_last_recorded_before(
+    hass: HomeAssistant, statistic_id: str, before: datetime
+) -> datetime | None:
+    """Return the start of the newest recorded hour before `before`, if any."""
+    for lookback in (timedelta(days=2), BASELINE_LOOKBACK, LONG_LOOKBACK):
+        rows = (await _async_sums_before(hass, {statistic_id}, before, lookback))[
+            statistic_id
+        ]
+        if rows:
+            return dt_util.utc_from_timestamp(rows[-1][0])
+    return None
 
 
 async def async_recorded_between(
