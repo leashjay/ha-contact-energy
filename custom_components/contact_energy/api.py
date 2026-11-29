@@ -1,30 +1,41 @@
-"""Contact Energy API."""
+"""Client for Contact Energy's usage API."""
 
-import datetime as dt
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, timedelta
 import logging
 import threading
 import time
+from typing import Any
+from urllib.parse import quote, urlencode
 
 import requests
 
 _LOGGER = logging.getLogger(__name__)
 
+URL_BASE = "https://api.contact-digital-prod.net"
+
 # Shared platform key extracted from myaccount.contact.co.nz — public, not a user secret,
 # but may be rotated by Contact Energy without notice.
 CONTACT_ENERGY_API_KEY = "z840P4lQCH9TqcjC9L2pP157DZcZJMcr5tVQCvyx"
 
-# Responses that mean the login token is no longer accepted.
-_AUTH_REJECTED = (requests.codes.unauthorized, requests.codes.forbidden)
+_TIMEOUT = (10, 30)
 
 # Contact answers an expired login token with HTTP 502, not 401/403, so the
 # token cannot be detected as rejected. Sign in again once it is this old
-# (seconds), and once more after a 5xx unless it was issued just now.
-_TOKEN_MAX_AGE = 30 * 60
-_TOKEN_JUST_ISSUED = 60
+# (seconds), and once more after a failed usage request unless it was issued
+# just now.
+TOKEN_MAX_AGE = 30 * 60
+TOKEN_JUST_ISSUED = 60
+
+# Answers to a usage request that may mean the login token is no longer accepted.
+_AUTH_REJECTED = (requests.codes.unauthorized, requests.codes.forbidden)
 
 
 class ContactEnergyError(Exception):
-    """Signing in to Contact Energy failed."""
+    """Talking to Contact Energy failed."""
 
 
 class CannotConnect(ContactEnergyError):
@@ -39,172 +50,227 @@ class NoAccount(ContactEnergyError):
     """The login has no account with a contract."""
 
 
-class ContactEnergyApi:
-    """Class for Contact Energy API."""
+@dataclass(frozen=True, slots=True)
+class Session:
+    """Everything a signed-in client knows about the login."""
 
-    def __init__(self, email, password):
-        """Initialise Contact Energy API."""
-        self._api_token = ""
-        self._api_session = ""
-        self._contractId = ""
-        self._gas_contract_id = ""
-        self._accountId = ""
-        self._url_base = "https://api.contact-digital-prod.net"
+    token: str
+    # time.monotonic() when the token was issued
+    issued_at: float
+    session: str
+    account_id: str
+    electricity_contract: str
+    gas_contract: str | None
+
+
+class ContactEnergyClient:
+    """Signs in to Contact Energy and fetches usage.
+
+    Every method makes blocking HTTP requests, so Home Assistant calls them
+    in its executor. The scheduled refresh and the background backfill share
+    one client, so signing in is serialised with a lock.
+    """
+
+    def __init__(self, email: str, password: str) -> None:
+        """Initialise the client; nothing is sent until the first sign-in."""
         self._email = email
         self._password = password
-        # monotonic time of the last successful login; None until then
-        self._token_time = None
-        # Serialises sign-in across the sensors and background backfill, which
-        # share this object and call it from executor threads. Re-entrant
-        # because a sign-in can run from inside a request made during one.
-        self._login_lock = threading.RLock()
+        self._session: Session | None = None
+        # Set once Contact refuses the password. Sending it again could lock
+        # the Contact account, so this client never tries again; Home
+        # Assistant creates a new client after the user re-enters it.
+        self._credentials_refused = False
+        self._lock = threading.Lock()
 
-    def login(self):
-        """Sign in and look up the account. Returns True on success, False otherwise."""
-        try:
-            self.authenticate()
-        except ContactEnergyError:
-            return False
-        return True
+    @property
+    def session(self) -> Session | None:
+        """The current sign-in, or None before the first one."""
+        return self._session
 
-    def authenticate(self):
+    def sign_in(self) -> Session:
         """Sign in, open a session and look up the account and contracts.
 
         Raises InvalidAuth if the email address or password is refused,
         NoAccount if the login has no usable account or contract, and
         CannotConnect for anything else that goes wrong.
         """
-        with self._login_lock:
-            self._request_token()
-            self._request_session()
-            self._load_accounts()
+        with self._lock:
+            return self._sign_in_locked()
 
-    def refresh_session(self):
-        """Open a session and look up the account. Returns True if the session opened."""
-        try:
-            self._request_session()
-        except ContactEnergyError:
-            return False
-        self.get_accounts()
-        return True
+    def ensure_signed_in(self) -> Session:
+        """Return the current sign-in, signing in first if there is none or it is old."""
+        with self._lock:
+            current = self._session
+            if current is None or _age(current) > TOKEN_MAX_AGE:
+                if current is not None:
+                    _LOGGER.debug(
+                        "Login token is %d s old; signing in again", _age(current)
+                    )
+                return self._sign_in_locked()
+            return current
 
-    def get_accounts(self):
-        """Look up the first account and its contracts. Returns True on success."""
-        try:
-            self._load_accounts()
-        except ContactEnergyError:
-            return False
-        return True
+    def fetch_hourly_usage(self, day: date) -> list[dict[str, Any]]:
+        """Return the hourly usage points for one day; empty if none are published yet."""
+        session = self.ensure_signed_in()
+        day_text = day.isoformat()
+        return self._fetch_usage(
+            session, lambda s: s.electricity_contract, "hourly", day_text, day_text
+        )
 
-    def _request_token(self):
-        headers = {"x-api-key": CONTACT_ENERGY_API_KEY}
-        data = {"username": self._email, "password": self._password}
+    def fetch_gas_usage(self, start: date, end: date) -> list[dict[str, Any]]:
+        """Return the monthly gas usage points between two days; empty if none.
+
+        Gas meters are read monthly, and Contact reports no cost for gas.
+        Raises NoAccount if the login has no gas contract.
+        """
+        session = self.ensure_signed_in()
+        return self._fetch_usage(
+            session,
+            _gas_contract,
+            "monthly",
+            start.isoformat(),
+            end.isoformat(),
+        )
+
+    def _sign_in_locked(self) -> Session:
+        if self._credentials_refused:
+            # No request: the password was already refused once.
+            raise InvalidAuth
+        token = self._request_token()
+        issued_at = time.monotonic()
+        session_id = self._request_session()
+        account_id, contract_ids = self._load_account(session_id)
+        electricity, gas = _pick_contracts(
+            contract_ids,
+            self._find_hourly_contract(token, account_id, contract_ids)
+            if len(contract_ids) > 1
+            else None,
+        )
+        # Assigned in one step so other threads never see a half-finished sign-in.
+        self._session = Session(
+            token=token,
+            issued_at=issued_at,
+            session=session_id,
+            account_id=account_id,
+            electricity_contract=electricity,
+            gas_contract=gas,
+        )
+        _LOGGER.debug("Signed in")
+        return self._session
+
+    def _request_token(self) -> str:
         try:
-            result = requests.post(
-                self._url_base + "/login/v2",
-                json=data,
-                headers=headers,
-                timeout=(10, 30),
+            response = requests.post(
+                f"{URL_BASE}/login/v2",
+                json={"username": self._email, "password": self._password},
+                headers={"x-api-key": CONTACT_ENERGY_API_KEY},
+                timeout=_TIMEOUT,
             )
         except requests.RequestException as err:
             # Only the exception type is logged: its text can include the request URL.
-            _LOGGER.error("Failed to login: %s", type(err).__name__)
+            _LOGGER.error("Failed to sign in: %s", type(err).__name__)
             raise CannotConnect from None
-        if result.status_code != requests.codes.ok:
-            _LOGGER.error("Failed to login: HTTP %s", result.status_code)
+        # Contact answers a wrong email or password with 401. Anything else
+        # (400, 403 from its gateway, 429, 5xx) says nothing about the password.
+        if response.status_code == requests.codes.unauthorized:
+            _LOGGER.error("Contact Energy refused the email address or password")
+            self._credentials_refused = True
+            self._session = None
             raise InvalidAuth
-        try:
-            self._api_token = result.json()["token"]
-        except ValueError, KeyError, TypeError:
-            _LOGGER.error("Failed to login: unexpected response")
-            raise CannotConnect from None
-        self._token_time = time.monotonic()
-        _LOGGER.debug("Logged in")
-
-    def _request_session(self):
-        headers = {"x-api-key": CONTACT_ENERGY_API_KEY}
-        data = {"username": self._email, "password": self._password}
-        try:
-            result = requests.post(
-                self._url_base + "/login/v2/refresh",
-                json=data,
-                headers=headers,
-                timeout=(10, 30),
-            )
-        except requests.RequestException as err:
-            _LOGGER.error("Failed to refresh session: %s", type(err).__name__)
-            raise CannotConnect from None
-        if result.status_code != requests.codes.ok:
-            _LOGGER.error("Failed to refresh session: HTTP %s", result.status_code)
+        if response.status_code != requests.codes.ok:
+            _LOGGER.error("Failed to sign in: HTTP %s", response.status_code)
             raise CannotConnect
         try:
-            self._api_session = result.json()["session"]
+            token = response.json()["token"]
         except ValueError, KeyError, TypeError:
-            _LOGGER.error("Failed to refresh session: unexpected response")
+            _LOGGER.error("Failed to sign in: unexpected response")
             raise CannotConnect from None
-        _LOGGER.debug("Refreshed session")
+        if not isinstance(token, str) or not token:
+            _LOGGER.error("Failed to sign in: unexpected response")
+            raise CannotConnect
+        return token
 
-    def _load_accounts(self):
-        headers = {"x-api-key": CONTACT_ENERGY_API_KEY, "session": self._api_session}
+    def _request_session(self) -> str:
         try:
-            result = requests.get(
-                self._url_base + "/customer/v2?fetchAccounts=true",
-                headers=headers,
-                timeout=(10, 30),
+            response = requests.post(
+                f"{URL_BASE}/login/v2/refresh",
+                json={"username": self._email, "password": self._password},
+                headers={"x-api-key": CONTACT_ENERGY_API_KEY},
+                timeout=_TIMEOUT,
+            )
+        except requests.RequestException as err:
+            _LOGGER.error("Failed to open a session: %s", type(err).__name__)
+            raise CannotConnect from None
+        if response.status_code != requests.codes.ok:
+            _LOGGER.error("Failed to open a session: HTTP %s", response.status_code)
+            raise CannotConnect
+        try:
+            session_id = response.json()["session"]
+        except ValueError, KeyError, TypeError:
+            _LOGGER.error("Failed to open a session: unexpected response")
+            raise CannotConnect from None
+        if not isinstance(session_id, str) or not session_id:
+            _LOGGER.error("Failed to open a session: unexpected response")
+            raise CannotConnect
+        return session_id
+
+    def _load_account(self, session_id: str) -> tuple[str, list[str]]:
+        """Return the first account's id and its contract ids, in listed order."""
+        try:
+            response = requests.get(
+                f"{URL_BASE}/customer/v2?{urlencode({'fetchAccounts': 'true'})}",
+                headers={"x-api-key": CONTACT_ENERGY_API_KEY, "session": session_id},
+                timeout=_TIMEOUT,
             )
         except requests.RequestException as err:
             _LOGGER.error("Failed to fetch customer accounts: %s", type(err).__name__)
             raise CannotConnect from None
-        if result.status_code != requests.codes.ok:
+        if response.status_code != requests.codes.ok:
             _LOGGER.error(
-                "Failed to fetch customer accounts: HTTP %s", result.status_code
+                "Failed to fetch customer accounts: HTTP %s", response.status_code
             )
             raise CannotConnect
         try:
-            data = result.json()
-            account_id = data["accounts"][0]["id"]
-            contracts = data["accounts"][0]["contracts"]
-            contract_id = contracts[0]["contractId"]
-        except ValueError, KeyError, IndexError, TypeError:
+            data = response.json()
+        except ValueError:
+            _LOGGER.error("Failed to fetch customer accounts: unexpected response")
+            raise CannotConnect from None
+        try:
+            account = data["accounts"][0]
+            account_id = account["id"]
+            contracts = account["contracts"]
+            first = contracts[0]["contractId"]
+        except KeyError, IndexError, TypeError:
             _LOGGER.error("Customer has no usable account or contract")
             raise NoAccount from None
-        ids = [c.get("contractId") for c in contracts if isinstance(c, dict)]
-        ids = [i for i in ids if i]
-        electricity, gas = contract_id, ""
-        if len(ids) > 1 and contract_id == ids[0]:
-            gas = ids[1]
-        # The API has no field distinguishing electricity from gas, and the
-        # contracts are not in a fixed order: on some dual-fuel accounts
-        # the gas contract comes first. Only the electricity contract
-        # serves hourly usage, so probe for it; unless exactly one
-        # contract does (e.g. the API is down), keep the listed order.
-        # The probe needs the account id, but the contracts are only
-        # assigned once it is done: both sensors share this object and
-        # must not see a half-finished pick.
-        self._accountId = account_id
-        hourly = self._find_hourly_contract(ids) if len(ids) > 1 else ""
-        if hourly:
-            electricity = hourly
-            others = [i for i in ids if i != hourly]
-            gas = others[0] if others else ""
-        self._contractId, self._gas_contract_id = electricity, gas
-        _LOGGER.debug("Retrieved accounts")
+        if account_id in (None, "") or first in (None, ""):
+            _LOGGER.error("Customer has no usable account or contract")
+            raise NoAccount
+        ids = [
+            str(c["contractId"])
+            for c in contracts
+            if isinstance(c, dict) and c.get("contractId") not in (None, "")
+        ]
+        return str(account_id), ids
 
-    def _find_hourly_contract(self, contract_ids):
-        """Return the one contract that serves hourly usage, or "" if unsure.
+    def _find_hourly_contract(
+        self, token: str, account_id: str, contract_ids: list[str]
+    ) -> str | None:
+        """Return the one contract that serves hourly usage, or None if unsure.
 
         Probes a day far enough back to have been published (Contact Energy
         runs about two days late). Gas contracts answer HTTP 502 here. A
         contract only counts if it returns usage data, and only when exactly
         one contract does: a one-off failure on the electricity contract must
-        not swap the two.
+        not swap the two. Runs while signing in, so it makes each request
+        once and never signs in itself.
         """
-        day = (dt.date.today() - dt.timedelta(days=3)).isoformat()
+        day = (date.today() - timedelta(days=3)).isoformat()
         serving = []
         for contract_id in contract_ids:
             try:
                 response = self._post_usage(
-                    contract_id, "hourly", day, day, renew=False
+                    token, account_id, contract_id, "hourly", day, day
                 )
             except requests.RequestException as err:
                 _LOGGER.debug("Contract probe failed: %s", type(err).__name__)
@@ -221,144 +287,141 @@ class ContactEnergyApi:
             return serving[0]
         if len(serving) > 1:
             _LOGGER.debug("Several contracts serve hourly usage; keeping listed order")
-        return ""
+        return None
 
-    def _token_age(self):
-        """Seconds since the last login, or None if the token's age is unknown."""
-        if self._token_time is None:
-            return None
-        return time.monotonic() - self._token_time
+    def _fetch_usage(
+        self,
+        session: Session,
+        contract_of: Callable[[Session], str],
+        interval: str,
+        date_from: str,
+        date_to: str,
+    ) -> list[dict[str, Any]]:
+        """Request usage, signing in again and retrying once if the token may be stale.
 
-    def _post_usage(self, contract_id, interval, date_from, date_to, *, renew=True):
-        """POST a usage request, signing in again if the token may have expired.
-
-        With renew=False it makes the request once and never signs in, for
-        requests made while signing in (the contract probe).
-        Raises requests.RequestException like requests.post.
+        contract_of picks the contract from a session, so a retry uses the
+        contract found by the new sign-in.
         """
-        url = (
-            f"{self._url_base}/usage/v2/{contract_id}"
-            f"?ba={self._accountId}&interval={interval}&from={date_from}&to={date_to}"
+        response = self._request_usage(
+            session, contract_of(session), interval, date_from, date_to
         )
-        age = self._token_age()
-        if renew and self._api_token and age is not None and age > _TOKEN_MAX_AGE:
-            _LOGGER.debug("Login token is %d s old; signing in again", age)
-            self.login()
-        response = requests.post(url, headers=self._usage_headers(), timeout=(10, 30))
-        age = self._token_age()
         if (
-            renew
-            and response.status_code >= 500
-            and age is not None
-            and age > _TOKEN_JUST_ISSUED
-        ):
+            response.status_code >= 500 or response.status_code in _AUTH_REJECTED
+        ) and _age(session) > TOKEN_JUST_ISSUED:
             _LOGGER.info(
                 "Usage request returned HTTP %s; signing in again and retrying",
                 response.status_code,
             )
-            if self.login():
-                response = requests.post(
-                    url, headers=self._usage_headers(), timeout=(10, 30)
-                )
-        return response
-
-    def _usage_headers(self):
-        return {
-            "x-api-key": CONTACT_ENERGY_API_KEY,
-            "authorization": self._api_token,
-        }
-
-    def get_usage(self, year, month, day):
-        """Fetch hourly usage data for a single day.
-
-        Returns the data, or False on any failure. A rejected token is cleared so
-        the caller knows to log in again.
-        """
-        if not self._contractId or not self._accountId:
-            _LOGGER.error("No account or contract known yet; cannot fetch usage")
-            return False
-        date = f"{year}-{str(month).zfill(2)}-{str(day).zfill(2)}"
-        try:
-            response = self._post_usage(self._contractId, "hourly", date, date)
-        except requests.RequestException as err:
-            _LOGGER.error(
-                "Failed to fetch usage for %s/%s/%s: %s",
-                year,
-                month,
-                day,
-                type(err).__name__,
+            session = self._renew(session)
+            response = self._request_usage(
+                session, contract_of(session), interval, date_from, date_to
             )
-            return False
-        if response.status_code == requests.codes.ok:
-            try:
-                data = response.json()
-            except ValueError:
-                _LOGGER.error(
-                    "Failed to fetch usage for %s/%s/%s: unexpected response",
-                    year,
-                    month,
-                    day,
-                )
-                return False
-            if not data:
-                _LOGGER.info("No usage data returned for %s/%s/%s", year, month, day)
-            return data
-        if response.status_code in _AUTH_REJECTED:
-            _LOGGER.info("Login token rejected; will log in again")
-            self._api_token = ""
-        _LOGGER.error(
-            "Failed to fetch usage for %s/%s/%s: HTTP %s",
-            year,
-            month,
-            day,
-            response.status_code,
-        )
-        return False
-
-    def get_gas_usage(self, date_from, date_to):
-        """Fetch monthly gas usage data (kWh) for the gas contract, if present.
-
-        Gas meters are read monthly rather than hourly, and Contact Energy's
-        API does not return a dollarValue for gas usage points. Returns the
-        data, or False on any failure (a rejected token is cleared, as for
-        `get_usage`).
-        """
-        if not self._gas_contract_id or not self._accountId:
-            return False
+        if response.status_code != requests.codes.ok:
+            _LOGGER.error(
+                "Failed to fetch %s usage for %s to %s: HTTP %s",
+                interval,
+                date_from,
+                date_to,
+                response.status_code,
+            )
+            raise CannotConnect
         try:
-            response = self._post_usage(
-                self._gas_contract_id, "monthly", date_from, date_to
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, list):
+            _LOGGER.error(
+                "Failed to fetch %s usage for %s to %s: unexpected response",
+                interval,
+                date_from,
+                date_to,
+            )
+            raise CannotConnect
+        if not data:
+            _LOGGER.debug(
+                "No %s usage returned for %s to %s", interval, date_from, date_to
+            )
+        return data
+
+    def _renew(self, stale: Session) -> Session:
+        """Sign in again, unless another thread already did since `stale` was issued."""
+        with self._lock:
+            current = self._session
+            if current is not None and current is not stale:
+                return current
+            return self._sign_in_locked()
+
+    def _request_usage(
+        self,
+        session: Session,
+        contract_id: str,
+        interval: str,
+        date_from: str,
+        date_to: str,
+    ) -> requests.Response:
+        try:
+            return self._post_usage(
+                session.token,
+                session.account_id,
+                contract_id,
+                interval,
+                date_from,
+                date_to,
             )
         except requests.RequestException as err:
             _LOGGER.error(
-                "Failed to fetch gas usage for %s to %s: %s",
+                "Failed to fetch %s usage for %s to %s: %s",
+                interval,
                 date_from,
                 date_to,
                 type(err).__name__,
             )
-            return False
-        if response.status_code == requests.codes.ok:
-            try:
-                data = response.json()
-            except ValueError:
-                _LOGGER.error(
-                    "Failed to fetch gas usage for %s to %s: unexpected response",
-                    date_from,
-                    date_to,
-                )
-                return False
-            if not data:
-                _LOGGER.info(
-                    "No gas usage data returned for %s to %s", date_from, date_to
-                )
-            return data
-        if response.status_code in _AUTH_REJECTED:
-            _LOGGER.info("Login token rejected; will log in again")
-            self._api_token = ""
-        _LOGGER.error(
-            "Failed to fetch gas usage for %s to %s: HTTP %s",
-            date_from,
-            date_to,
-            response.status_code,
+            raise CannotConnect from None
+
+    @staticmethod
+    def _post_usage(
+        token: str,
+        account_id: str,
+        contract_id: str,
+        interval: str,
+        date_from: str,
+        date_to: str,
+    ) -> requests.Response:
+        """POST one usage request. Raises requests.RequestException like requests.post."""
+        query = urlencode(
+            {"ba": account_id, "interval": interval, "from": date_from, "to": date_to}
         )
-        return False
+        return requests.post(
+            f"{URL_BASE}/usage/v2/{quote(contract_id, safe='')}?{query}",
+            headers={"x-api-key": CONTACT_ENERGY_API_KEY, "authorization": token},
+            timeout=_TIMEOUT,
+        )
+
+
+def _age(session: Session) -> float:
+    """Seconds since the session's token was issued."""
+    return time.monotonic() - session.issued_at
+
+
+def _gas_contract(session: Session) -> str:
+    if session.gas_contract is None:
+        raise NoAccount
+    return session.gas_contract
+
+
+def _pick_contracts(
+    contract_ids: list[str], hourly: str | None
+) -> tuple[str, str | None]:
+    """Return the electricity contract and the gas contract (if any).
+
+    The API has no field distinguishing electricity from gas, and the
+    contracts are not in a fixed order: on some dual-fuel accounts the gas
+    contract comes first. Only the electricity contract serves hourly usage,
+    so the one contract the probe found serving it is electricity. Unless
+    exactly one did (e.g. the API is down), keep the listed order: first is
+    electricity, second is gas.
+    """
+    if hourly is not None:
+        others = [c for c in contract_ids if c != hourly]
+        return hourly, (others[0] if others else None)
+    return contract_ids[0], (contract_ids[1] if len(contract_ids) > 1 else None)

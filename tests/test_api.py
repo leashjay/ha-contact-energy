@@ -1,759 +1,350 @@
-"""Tests for ContactEnergyApi."""
+"""Tests for ContactEnergyClient, with Contact's API mocked by requests-mock."""
 
-from unittest.mock import MagicMock, patch
+from dataclasses import replace
+from datetime import date
+import threading
+import time
 
 import pytest
+import requests
 
 from custom_components.contact_energy.api import (
+    TOKEN_JUST_ISSUED,
+    TOKEN_MAX_AGE,
+    URL_BASE,
     CannotConnect,
-    ContactEnergyApi,
+    ContactEnergyClient,
     InvalidAuth,
     NoAccount,
+    Session,
 )
 
-
-@pytest.fixture()
-def api():
-    return ContactEnergyApi("user@example.com", "secret")
-
-
-# ---------------------------------------------------------------------------
-# login()
-# ---------------------------------------------------------------------------
+LOGIN = f"{URL_BASE}/login/v2"
+REFRESH = f"{URL_BASE}/login/v2/refresh"
+CUSTOMER = f"{URL_BASE}/customer/v2"
+EMAIL = "user@example.com"
+PASSWORD = "hunter2-secret"
 
 
-class TestLogin:
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_success_stores_token_and_loads_account(self, mock_post, api):
-        mock_post.return_value = MagicMock(
-            status_code=200, json=lambda: {"token": "tok123"}
-        )
-        with (
-            patch.object(api, "_request_session") as mock_session,
-            patch.object(api, "_load_accounts") as mock_accounts,
-        ):
-            result = api.login()
-
-        assert result is True
-        assert api._api_token == "tok123"
-        mock_session.assert_called_once()
-        mock_accounts.assert_called_once()
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_failure_returns_false(self, mock_post, api):
-        mock_post.return_value = MagicMock(status_code=401, text="Unauthorized")
-        assert api.login() is False
-        assert api._api_token == ""
+def usage_url(contract):
+    return f"{URL_BASE}/usage/v2/{contract}"
 
 
-# ---------------------------------------------------------------------------
-# refresh_session()
-# ---------------------------------------------------------------------------
-
-
-class TestRefreshSession:
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_success_stores_session_and_calls_get_accounts(self, mock_post, api):
-        mock_post.return_value = MagicMock(
-            status_code=200, json=lambda: {"session": "sess456"}
-        )
-        with patch.object(api, "get_accounts") as mock_accounts:
-            result = api.refresh_session()
-
-        assert result is True
-        assert api._api_session == "sess456"
-        mock_accounts.assert_called_once()
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_failure_returns_false(self, mock_post, api):
-        mock_post.return_value = MagicMock(status_code=403, text="Forbidden")
-        assert api.refresh_session() is False
-
-
-# ---------------------------------------------------------------------------
-# get_accounts()
-# ---------------------------------------------------------------------------
-
-
-class TestGetAccounts:
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_stores_account_and_contract_ids(self, mock_get, api):
-        mock_get.return_value = MagicMock(
-            status_code=200,
-            json=lambda: {
-                "accounts": [{"id": 11111, "contracts": [{"contractId": 22222}]}]
-            },
-        )
-        api.get_accounts()
-
-        assert api._accountId == 11111
-        assert api._contractId == 22222
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_no_second_contract_leaves_gas_contract_id_empty(self, mock_get, api):
-        mock_get.return_value = MagicMock(
-            status_code=200,
-            json=lambda: {
-                "accounts": [{"id": 11111, "contracts": [{"contractId": 22222}]}]
-            },
-        )
-        api.get_accounts()
-
-        assert api._gas_contract_id == ""
-
-    @patch(
-        "custom_components.contact_energy.api.requests.post",
-        return_value=MagicMock(status_code=502),
-    )
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_second_contract_stored_as_gas_contract_id(self, mock_get, _mock_post, api):
-        mock_get.return_value = MagicMock(
-            status_code=200,
-            json=lambda: {
-                "accounts": [
-                    {
-                        "id": 11111,
-                        "contracts": [
-                            {"contractId": 22222},
-                            {"contractId": 33333},
-                        ],
-                    }
-                ]
-            },
-        )
-        api.get_accounts()
-
-        assert api._contractId == 22222
-        assert api._gas_contract_id == 33333
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_failure_returns_false(self, mock_get, api):
-        mock_get.return_value = MagicMock(status_code=500, text="Error")
-        assert api.get_accounts() is False
-
-
-# ---------------------------------------------------------------------------
-# get_usage()
-# ---------------------------------------------------------------------------
-
-
-class TestGetUsage:
-    def _make_api(self, contract_id=12345, account_id=67890):
-        a = ContactEnergyApi("u@example.com", "p")
-        a._contractId = contract_id
-        a._accountId = account_id
-        a._api_token = "token"
-        return a
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_success_returns_data(self, mock_post):
-        payload = [
-            {
-                "date": "2026-05-01T00:00:00.000+12:00",
-                "value": "1.5",
-                "offpeakValue": "0.12",
-            }
+def accounts(*contracts, account_id=1):
+    return {
+        "accounts": [
+            {"id": account_id, "contracts": [{"contractId": c} for c in contracts]}
         ]
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: payload)
+    }
 
-        result = self._make_api().get_usage(2026, 5, 1)
 
-        assert result == payload
+@pytest.fixture
+def client():
+    return ContactEnergyClient(EMAIL, PASSWORD)
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_failure_returns_false(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=500)
-        assert self._make_api().get_usage(2026, 5, 1) is False
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_url_contains_contract_and_account(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        api = self._make_api(contract_id=99999, account_id=88888)
-        api.get_usage(2026, 5, 1)
+@pytest.fixture
+def contact(requests_mock):
+    """Contact's sign-in endpoints answering for a one-contract account."""
 
-        url = mock_post.call_args[0][0]
-        assert "99999" in url
-        assert "88888" in url
+    class Contact:
+        login = requests_mock.post(LOGIN, json={"token": "tok"})
+        refresh = requests_mock.post(REFRESH, json={"session": "sess"})
+        customer = requests_mock.get(CUSTOMER, json=accounts(2))
+        mock = requests_mock
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_month_and_day_are_zero_padded(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        self._make_api().get_usage(2026, 3, 5)
+        @staticmethod
+        def tokens(*tokens):
+            """Make successive sign-ins issue these tokens."""
+            requests_mock.post(LOGIN, [{"json": {"token": t}} for t in tokens])
 
-        url = mock_post.call_args[0][0]
-        assert "2026-03-05" in url
+        @staticmethod
+        def sign_ins():
+            return sum(1 for r in requests_mock.request_history if r.url == LOGIN)
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_integer_contract_and_account_ids_do_not_raise(self, mock_post):
-        """Regression: API returns integer IDs; string concatenation must not fail."""
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        api = self._make_api(contract_id=12345, account_id=67890)
-        # Both IDs are already integers — this was the original TypeError
-        result = api.get_usage(2026, 1, 1)
-        assert result is not False
+    return Contact
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_from_and_to_dates_match(self, mock_post):
-        """from= and to= should be the same date for a single-day query."""
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        self._make_api().get_usage(2026, 11, 30)
 
-        url = mock_post.call_args[0][0]
-        assert "from=2026-11-30" in url
-        assert "to=2026-11-30" in url
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_interval_is_hourly(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        self._make_api().get_usage(2026, 5, 1)
-
-        url = mock_post.call_args[0][0]
-        assert "interval=hourly" in url
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_empty_response_returns_empty_list(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        result = self._make_api().get_usage(2026, 5, 1)
-        assert result == []
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_auth_header_uses_api_token(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        api = self._make_api()
-        api._api_token = "mytoken"
-        api.get_usage(2026, 5, 1)
-
-        headers = mock_post.call_args[1]["headers"]
-        assert headers["authorization"] == "mytoken"
+def age(client, seconds):
+    """Make the client's token look `seconds` old."""
+    client._session = replace(client.session, issued_at=time.monotonic() - seconds)
 
 
 # ---------------------------------------------------------------------------
-# Failures must come back as False, never as exceptions
+# sign_in(): the three steps and how failures are reported
 # ---------------------------------------------------------------------------
 
 
-class TestNetworkAndBadResponses:
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_login_network_error_returns_false(self, mock_post, api):
-        import requests
+class TestSignIn:
+    def test_success_returns_the_session(self, client, contact):
+        session = client.sign_in()
 
-        mock_post.side_effect = requests.ConnectionError("boom")
-        assert api.login() is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_login_without_token_in_response_returns_false(self, mock_post, api):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: {})
-        assert api.login() is False
-        assert api._api_token == ""
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_refresh_network_error_returns_false(self, mock_post, api):
-        import requests
-
-        mock_post.side_effect = requests.Timeout("slow")
-        assert api.refresh_session() is False
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_get_accounts_success_returns_true(self, mock_get, api):
-        mock_get.return_value = MagicMock(
-            status_code=200,
-            json=lambda: {"accounts": [{"id": 1, "contracts": [{"contractId": 2}]}]},
+        assert session == Session(
+            token="tok",
+            issued_at=session.issued_at,
+            session="sess",
+            account_id="1",
+            electricity_contract="2",
+            gas_contract=None,
         )
-        assert api.get_accounts() is True
+        assert client.session is session
 
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_get_accounts_with_no_accounts_returns_false(self, mock_get, api):
-        mock_get.return_value = MagicMock(
-            status_code=200, json=lambda: {"accounts": []}
+    def test_sends_credentials_and_api_key(self, client, contact):
+        client.sign_in()
+
+        login = contact.login.last_request
+        assert login.json() == {"username": EMAIL, "password": PASSWORD}
+        assert login.headers["x-api-key"]
+        assert contact.refresh.last_request.json() == login.json()
+        assert contact.customer.last_request.headers["session"] == "sess"
+        assert contact.customer.last_request.qs == {"fetchaccounts": ["true"]}
+
+    def test_records_when_the_token_was_issued(self, client, contact):
+        before = time.monotonic()
+        session = client.sign_in()
+        assert before <= session.issued_at <= time.monotonic()
+
+    def test_401_means_the_password_was_refused(self, client, contact):
+        contact.mock.post(LOGIN, status_code=401, json={"statusCode": 1501})
+        with pytest.raises(InvalidAuth):
+            client.sign_in()
+        assert client.session is None
+
+    @pytest.mark.parametrize("status", [400, 403, 404, 429, 500, 502, 503])
+    def test_other_login_failures_are_cannot_connect(self, client, contact, status):
+        """Only 401 means the password was refused: 400 is a malformed body,
+        403 a rejected x-api-key at Contact's gateway, 429/5xx an outage."""
+        contact.mock.post(LOGIN, status_code=status)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    @pytest.mark.parametrize(
+        "error", [requests.ConnectionError, requests.Timeout, requests.TooManyRedirects]
+    )
+    def test_network_error_at_login_is_cannot_connect(self, client, contact, error):
+        contact.mock.post(LOGIN, exc=error)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"json": {}}, {"text": "not json"}, {"json": {"token": ""}}]
+    )
+    def test_login_without_a_token_is_cannot_connect(self, client, contact, kwargs):
+        contact.mock.post(LOGIN, **kwargs)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    @pytest.mark.parametrize("status", [401, 403, 500])
+    def test_session_failure_is_cannot_connect(self, client, contact, status):
+        contact.mock.post(REFRESH, status_code=status)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"exc": requests.Timeout}, {"json": {}}, {"json": {"session": ""}}],
+    )
+    def test_session_network_error_or_bad_answer(self, client, contact, kwargs):
+        contact.mock.post(REFRESH, **kwargs)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"status_code": 500}, {"status_code": 503}, {"exc": requests.ConnectionError}],
+    )
+    def test_account_lookup_failure_is_cannot_connect(self, client, contact, kwargs):
+        contact.mock.get(CUSTOMER, **kwargs)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    def test_unreadable_account_lookup_is_cannot_connect(self, client, contact):
+        contact.mock.get(CUSTOMER, text="<html>")
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"accounts": []},
+            {},
+            {"accounts": [{"id": 1, "contracts": []}]},
+            {"accounts": [{"id": 1}]},
+            {"accounts": [{"contracts": [{"contractId": 2}]}]},
+            {"accounts": [{"id": 1, "contracts": [{"contractId": None}]}]},
+            {"accounts": [{"id": None, "contracts": [{"contractId": 2}]}]},
+            [],
+        ],
+    )
+    def test_no_usable_account_is_no_account(self, client, contact, body):
+        contact.mock.get(CUSTOMER, json=body)
+        with pytest.raises(NoAccount):
+            client.sign_in()
+
+    def test_integer_ids_become_strings(self, client, contact):
+        """Regression: the API returns integer IDs."""
+        contact.mock.get(CUSTOMER, json=accounts(22222, account_id=11111))
+        session = client.sign_in()
+        assert (session.account_id, session.electricity_contract) == ("11111", "22222")
+
+    def test_failure_keeps_the_previous_session(self, client, contact):
+        first = client.sign_in()
+        contact.mock.post(LOGIN, status_code=503)
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+        assert client.session is first
+
+    def test_nothing_secret_is_logged(self, client, contact, caplog):
+        caplog.set_level("DEBUG")
+        contact.mock.post(
+            LOGIN, exc=requests.ConnectionError(f"https://secret-url/?ba=123 {EMAIL}")
         )
-        assert api.get_accounts() is False
-        assert api._contractId == ""
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_get_accounts_network_error_returns_false(self, mock_get, api):
-        import requests
-
-        mock_get.side_effect = requests.ConnectionError("boom")
-        assert api.get_accounts() is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_usage_network_error_returns_false(self, mock_post):
-        import requests
-
-        mock_post.side_effect = requests.ConnectionError("boom")
-        assert TestGetUsage()._make_api().get_usage(2026, 5, 1) is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_usage_invalid_json_returns_false(self, mock_post):
-        def bad():
-            raise ValueError("not json")
-
-        mock_post.return_value = MagicMock(status_code=200, json=bad)
-        assert TestGetUsage()._make_api().get_usage(2026, 5, 1) is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_usage_without_known_account_does_not_call_api(self, mock_post, api):
-        assert api.get_usage(2026, 5, 1) is False
-        mock_post.assert_not_called()
-
-    @pytest.mark.parametrize("status", [401, 403])
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_rejected_token_is_cleared_so_caller_logs_in_again(self, mock_post, status):
-        mock_post.return_value = MagicMock(status_code=status)
-        api = TestGetUsage()._make_api()
-
-        assert api.get_usage(2026, 5, 1) is False
-        assert api._api_token == ""
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_server_error_keeps_the_token(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=500)
-        api = TestGetUsage()._make_api()
-
-        api.get_usage(2026, 5, 1)
-
-        assert api._api_token == "token"
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_network_error_text_is_not_logged(self, mock_post, api, caplog):
-        import requests
-
-        mock_post.side_effect = requests.ConnectionError("https://secret-url/?ba=123")
-        api.login()
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+        contact.mock.post(LOGIN, status_code=401)
+        with pytest.raises(InvalidAuth):
+            client.sign_in()
 
         assert "secret-url" not in caplog.text
-
-
-# get_gas_usage()
-# ---------------------------------------------------------------------------
-
-
-class TestGetGasUsage:
-    def _make_api(self, gas_contract_id=54321, account_id=67890):
-        a = ContactEnergyApi("u@example.com", "p")
-        a._gas_contract_id = gas_contract_id
-        a._accountId = account_id
-        a._api_token = "token"
-        return a
-
-    def test_no_gas_contract_returns_false(self):
-        api = ContactEnergyApi("u@example.com", "p")
-        api._gas_contract_id = ""
-        assert api.get_gas_usage("2025-07-01", "2026-09-01") is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_success_returns_data(self, mock_post):
-        payload = [{"date": "2025-07-01T00:00:00.000+12:00", "value": "733.543"}]
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: payload)
-
-        result = self._make_api().get_gas_usage("2025-07-01", "2026-09-01")
-
-        assert result == payload
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_failure_returns_false(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=500)
-        assert self._make_api().get_gas_usage("2025-07-01", "2026-09-01") is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_url_contains_gas_contract_and_account(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        api = self._make_api(gas_contract_id=99999, account_id=88888)
-        api.get_gas_usage("2025-07-01", "2026-09-01")
-
-        url = mock_post.call_args[0][0]
-        assert "99999" in url
-        assert "88888" in url
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_interval_is_monthly(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        self._make_api().get_gas_usage("2025-07-01", "2026-09-01")
-
-        url = mock_post.call_args[0][0]
-        assert "interval=monthly" in url
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_from_and_to_dates_used_verbatim(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        self._make_api().get_gas_usage("2025-07-01", "2026-09-01")
-
-        url = mock_post.call_args[0][0]
-        assert "from=2025-07-01" in url
-        assert "to=2026-09-01" in url
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_empty_response_returns_empty_list(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        result = self._make_api().get_gas_usage("2025-07-01", "2026-09-01")
-        assert result == []
+        assert EMAIL not in caplog.text
+        assert PASSWORD not in caplog.text
 
 
 # ---------------------------------------------------------------------------
-# Gas requests get the same protection as electricity ones
+# The refused-password latch
 # ---------------------------------------------------------------------------
 
 
-def _gas_api():
-    a = ContactEnergyApi("u@example.com", "p")
-    a._gas_contract_id = "G1"
-    a._accountId = "A1"
-    a._api_token = "token"
-    return a
-
-
-class TestGasRequestsAreHardened:
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_network_error_returns_false(self, mock_post):
-        import requests
-
-        mock_post.side_effect = requests.ConnectionError("https://secret/?ba=1")
-        assert _gas_api().get_gas_usage("2025-01-01", "2025-02-01") is False
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_invalid_json_returns_false(self, mock_post):
-        def bad():
-            raise ValueError("not json")
-
-        mock_post.return_value = MagicMock(status_code=200, json=bad)
-        assert _gas_api().get_gas_usage("2025-01-01", "2025-02-01") is False
-
-    @pytest.mark.parametrize("status", [401, 403])
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_rejected_token_is_cleared(self, mock_post, status):
-        mock_post.return_value = MagicMock(status_code=status)
-        api = _gas_api()
-
-        assert api.get_gas_usage("2025-01-01", "2025-02-01") is False
-        assert api._api_token == ""
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_no_gas_contract_makes_no_request(self, mock_post):
-        api = _gas_api()
-        api._gas_contract_id = ""
-
-        assert api.get_gas_usage("2025-01-01", "2025-02-01") is False
-        mock_post.assert_not_called()
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_url_uses_the_gas_contract_and_monthly_interval(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        _gas_api().get_gas_usage("2025-01-01", "2025-02-01")
-
-        url = mock_post.call_args[0][0]
-        assert "/usage/v2/G1?" in url
-        assert "interval=monthly" in url
-
-
-def _serving():
-    """A probe response from a contract that serves hourly usage."""
-    return MagicMock(status_code=200, json=lambda: [{"value": "1.5"}])
-
-
-class TestGasContractDetection:
-    def _accounts(self, contracts):
-        return MagicMock(
-            status_code=200,
-            json=lambda: {"accounts": [{"id": 1, "contracts": contracts}]},
-        )
-
-    @patch(
-        "custom_components.contact_energy.api.requests.post",
-        return_value=MagicMock(status_code=502),
-    )
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_second_contract_is_taken_as_gas(self, mock_get, _mock_post, api):
-        mock_get.return_value = self._accounts([{"contractId": 10}, {"contractId": 20}])
-        assert api.get_accounts() is True
-        assert (api._contractId, api._gas_contract_id) == (10, 20)
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_single_contract_means_no_gas(self, mock_get, api):
-        mock_get.return_value = self._accounts([{"contractId": 10}])
-        assert api.get_accounts() is True
-        assert api._gas_contract_id == ""
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_malformed_second_contract_does_not_break_electricity(self, mock_get, api):
-        mock_get.return_value = self._accounts([{"contractId": 10}, {}])
-        assert api.get_accounts() is True
-        assert api._contractId == 10
-        assert api._gas_contract_id == ""
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_gas_listed_first_is_detected_by_probe(self, mock_get, mock_post, api):
-        mock_get.return_value = self._accounts([{"contractId": 20}, {"contractId": 10}])
-        mock_post.side_effect = lambda url, **kw: (
-            _serving() if "/usage/v2/10?" in url else MagicMock(status_code=502)
-        )
-        assert api.get_accounts() is True
-        assert (api._contractId, api._gas_contract_id) == (10, 20)
-        assert "interval=hourly" in mock_post.call_args_list[0][0][0]
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_probe_all_fail_keeps_listed_order(self, mock_get, mock_post, api):
-        mock_get.return_value = self._accounts([{"contractId": 20}, {"contractId": 10}])
-        mock_post.return_value = MagicMock(status_code=502)
-        assert api.get_accounts() is True
-        assert (api._contractId, api._gas_contract_id) == (20, 10)
-        assert mock_post.call_count == 2
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_empty_200_does_not_count_as_electricity(self, mock_get, mock_post, api):
-        """Electricity probe fails once, gas answers 200 with no data: no swap."""
-        mock_get.return_value = self._accounts([{"contractId": 10}, {"contractId": 20}])
-        mock_post.side_effect = lambda url, **kw: (
-            MagicMock(status_code=200, json=lambda: [])
-            if "/usage/v2/20?" in url
-            else MagicMock(status_code=502)
-        )
-        assert api.get_accounts() is True
-        assert (api._contractId, api._gas_contract_id) == (10, 20)
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_several_serving_contracts_keep_listed_order(
-        self, mock_get, mock_post, api
-    ):
-        mock_get.return_value = self._accounts([{"contractId": 20}, {"contractId": 10}])
-        mock_post.side_effect = lambda url, **kw: _serving()
-        assert api.get_accounts() is True
-        assert (api._contractId, api._gas_contract_id) == (20, 10)
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_contracts_are_not_changed_during_the_probe(self, mock_get, mock_post, api):
-        """Both sensors share the API object; they must never see a half pick."""
-        api._contractId, api._gas_contract_id = 10, 20
-        seen = []
-
-        def post(url, **kw):
-            seen.append((api._contractId, api._gas_contract_id))
-            return _serving() if "/usage/v2/10?" in url else MagicMock(status_code=502)
-
-        mock_get.return_value = self._accounts([{"contractId": 20}, {"contractId": 10}])
-        mock_post.side_effect = post
-        assert api.get_accounts() is True
-        assert seen == [(10, 20), (10, 20)]
-        assert (api._contractId, api._gas_contract_id) == (10, 20)
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_probe_network_error_falls_back_to_listed_order(
-        self, mock_get, mock_post, api
-    ):
-        import requests
-
-        mock_get.return_value = self._accounts([{"contractId": 10}, {"contractId": 20}])
-        mock_post.side_effect = requests.ConnectionError("down")
-        assert api.get_accounts() is True
-        assert (api._contractId, api._gas_contract_id) == (10, 20)
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    @patch("custom_components.contact_energy.api.requests.get")
-    def test_single_contract_is_not_probed(self, mock_get, mock_post, api):
-        mock_get.return_value = self._accounts([{"contractId": 10}])
-        assert api.get_accounts() is True
-        mock_post.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Expired login token: Contact answers it with HTTP 502, not 401/403
-# ---------------------------------------------------------------------------
-
-
-def _aged_api(age):
-    """An API whose token was issued `age` seconds ago."""
-    import time
-
-    a = ContactEnergyApi("u@example.com", "p")
-    a._contractId = 10
-    a._gas_contract_id = 20
-    a._accountId = 1
-    a._api_token = "old"
-    a._token_time = time.monotonic() - age
-    return a
-
-
-def _fake_login(api):
-    """Patch login() to issue a new token, like a real sign-in."""
-    import time
-
-    def login():
-        api._api_token = "new"
-        api._token_time = time.monotonic()
-        return True
-
-    return patch.object(api, "login", side_effect=login)
-
-
-def _status_by_token(old_status=502, new_status=200):
-    def post(url, headers=None, **kw):
-        if headers["authorization"] == "new":
-            return MagicMock(status_code=new_status, json=lambda: [{"value": "1"}])
-        return MagicMock(status_code=old_status)
-
-    return post
-
-
-class TestExpiredToken:
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_login_records_token_time(self, mock_post, api):
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: {"token": "t"})
-        with (
-            patch.object(api, "_request_session"),
-            patch.object(api, "_load_accounts"),
-        ):
-            assert api.login() is True
-        assert api._token_time is not None
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_502_with_old_token_signs_in_again_and_retries(self, mock_post):
-        api = _aged_api(600)
-        mock_post.side_effect = _status_by_token()
-        with _fake_login(api) as login:
-            assert api.get_usage(2026, 11, 20) == [{"value": "1"}]
-        login.assert_called_once()
-        assert mock_post.call_count == 2
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_gas_502_with_old_token_signs_in_again_and_retries(self, mock_post):
-        api = _aged_api(600)
-        mock_post.side_effect = _status_by_token()
-        with _fake_login(api) as login:
-            assert api.get_gas_usage("2025-01-01", "2025-02-01") == [{"value": "1"}]
-        login.assert_called_once()
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_502_after_fresh_login_is_not_retried(self, mock_post):
-        api = _aged_api(5)
-        mock_post.return_value = MagicMock(status_code=502)
-        with _fake_login(api) as login:
-            assert api.get_usage(2026, 11, 20) is False
-        login.assert_not_called()
-        assert mock_post.call_count == 1
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_persistent_502_signs_in_only_once(self, mock_post):
-        api = _aged_api(600)
-        mock_post.return_value = MagicMock(status_code=502)
-        with _fake_login(api) as login:
-            assert api.get_usage(2026, 11, 20) is False
-        login.assert_called_once()
-        assert mock_post.call_count == 2
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_old_token_is_renewed_before_the_request(self, mock_post):
-        api = _aged_api(31 * 60)
-        mock_post.side_effect = _status_by_token(old_status=200)
-        with _fake_login(api) as login:
-            api.get_usage(2026, 11, 20)
-        login.assert_called_once()
-        assert mock_post.call_count == 1
-        assert mock_post.call_args[1]["headers"]["authorization"] == "new"
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_failed_renewal_still_tries_the_request(self, mock_post):
-        api = _aged_api(31 * 60)
-        mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
-        with patch.object(api, "login", return_value=False):
-            assert api.get_usage(2026, 11, 20) == []
-
-
-# ---------------------------------------------------------------------------
-# authenticate()
-# ---------------------------------------------------------------------------
-
-
-def _response(status, body=None):
-    return MagicMock(status_code=status, json=lambda: body)
-
-
-_ACCOUNTS = {"accounts": [{"id": 1, "contracts": [{"contractId": 2}]}]}
-
-
-class TestAuthenticate:
-    @patch("custom_components.contact_energy.api.requests.get")
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_success_sets_token_session_and_contract(self, mock_post, mock_get, api):
-        mock_post.side_effect = [
-            _response(200, {"token": "tok"}),
-            _response(200, {"session": "sess"}),
-        ]
-        mock_get.return_value = _response(200, _ACCOUNTS)
-        api.authenticate()
-        assert (api._api_token, api._api_session) == ("tok", "sess")
-        assert (api._accountId, api._contractId) == (1, 2)
-
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_refused_password_raises_invalid_auth(self, mock_post, api):
-        mock_post.return_value = _response(401)
+class TestRefusedPasswordLatch:
+    def test_no_sign_in_is_sent_after_a_refusal(self, client, contact):
+        contact.mock.post(LOGIN, status_code=401)
         with pytest.raises(InvalidAuth):
-            api.authenticate()
+            client.sign_in()
+        sent = contact.mock.call_count
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_network_error_at_sign_in_raises_cannot_connect(self, mock_post, api):
-        import requests
+        for attempt in (
+            client.sign_in,
+            client.ensure_signed_in,
+            lambda: client.fetch_hourly_usage(date(2026, 5, 1)),
+            lambda: client.fetch_gas_usage(date(2025, 1, 1), date(2026, 1, 1)),
+        ):
+            with pytest.raises(InvalidAuth):
+                attempt()
 
-        mock_post.side_effect = requests.ConnectionError("boom")
+        assert contact.mock.call_count == sent
+
+    def test_refusal_while_renewing_stops_further_requests(self, client, contact):
+        client.sign_in()
+        age(client, TOKEN_MAX_AGE + 1)
+        contact.mock.post(LOGIN, status_code=401)
+
+        with pytest.raises(InvalidAuth):
+            client.fetch_hourly_usage(date(2026, 5, 1))
+        sent = contact.mock.call_count
+        with pytest.raises(InvalidAuth):
+            client.fetch_hourly_usage(date(2026, 5, 2))
+
+        assert contact.mock.call_count == sent
+        assert client.session is None
+
+    def test_refusal_during_a_usage_retry_latches_too(self, client, contact):
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        contact.mock.post(usage_url(2), status_code=502)
+        contact.mock.post(LOGIN, status_code=401)
+
+        with pytest.raises(InvalidAuth):
+            client.fetch_hourly_usage(date(2026, 5, 1))
+        sent = contact.mock.call_count
+        with pytest.raises(InvalidAuth):
+            client.fetch_hourly_usage(date(2026, 5, 1))
+        assert contact.mock.call_count == sent
+
+    def test_other_failures_do_not_latch(self, client, contact):
+        contact.mock.post(LOGIN, status_code=503)
         with pytest.raises(CannotConnect):
-            api.authenticate()
+            client.sign_in()
+        contact.mock.post(LOGIN, json={"token": "tok"})
 
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_session_failure_raises_cannot_connect(self, mock_post, api):
-        mock_post.side_effect = [_response(200, {"token": "tok"}), _response(500)]
+        assert client.sign_in().token == "tok"
+
+    def test_a_new_client_tries_again(self, client, contact):
+        contact.mock.post(LOGIN, status_code=401)
+        with pytest.raises(InvalidAuth):
+            client.sign_in()
+        contact.mock.post(LOGIN, json={"token": "tok"})
+
+        assert ContactEnergyClient(EMAIL, "new-password").sign_in().token == "tok"
+
+
+# ---------------------------------------------------------------------------
+# ensure_signed_in(): renewal and the lock
+# ---------------------------------------------------------------------------
+
+
+class TestEnsureSignedIn:
+    def test_signs_in_when_there_is_no_session(self, client, contact):
+        assert client.ensure_signed_in().token == "tok"
+        assert contact.sign_ins() == 1
+
+    def test_reuses_a_recent_session(self, client, contact):
+        first = client.ensure_signed_in()
+        age(client, TOKEN_MAX_AGE - 5)
+        assert client.ensure_signed_in() is client.session
+        assert client.session.token == first.token
+        assert contact.sign_ins() == 1
+
+    def test_renews_a_session_older_than_30_minutes(self, client, contact):
+        contact.tokens("old", "new")
+        client.ensure_signed_in()
+        age(client, TOKEN_MAX_AGE + 1)
+
+        assert client.ensure_signed_in().token == "new"
+        assert contact.sign_ins() == 2
+
+    def test_failed_renewal_raises(self, client, contact):
+        """The old token is probably expired (Contact answers 502 for it), so
+        the request isn't attempted with it."""
+        client.ensure_signed_in()
+        age(client, TOKEN_MAX_AGE + 1)
+        contact.mock.post(LOGIN, status_code=503)
+        usage = contact.mock.post(usage_url(2), json=[])
+
         with pytest.raises(CannotConnect):
-            api.authenticate()
+            client.fetch_hourly_usage(date(2026, 5, 1))
+        assert usage.call_count == 0
 
-    @patch("custom_components.contact_energy.api.requests.get")
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_account_lookup_failure_raises_cannot_connect(
-        self, mock_post, mock_get, api
-    ):
-        mock_post.side_effect = [
-            _response(200, {"token": "tok"}),
-            _response(200, {"session": "sess"}),
-        ]
-        mock_get.return_value = _response(503)
-        with pytest.raises(CannotConnect):
-            api.authenticate()
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_no_account_raises_no_account(self, mock_post, mock_get, api):
-        mock_post.side_effect = [
-            _response(200, {"token": "tok"}),
-            _response(200, {"session": "sess"}),
-        ]
-        mock_get.return_value = _response(200, {"accounts": []})
-        with pytest.raises(NoAccount):
-            api.authenticate()
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_login_returns_false_when_no_account(self, mock_post, mock_get, api):
-        mock_post.side_effect = [
-            _response(200, {"token": "tok"}),
-            _response(200, {"session": "sess"}),
-        ]
-        mock_get.return_value = _response(200, {"accounts": []})
-        assert api.login() is False
-
-    @patch("custom_components.contact_energy.api.requests.get")
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_concurrent_sign_ins_do_not_overlap(self, mock_post, mock_get, api):
-        import threading
-        import time
-
-        active = 0
-        most_active = 0
+    def test_concurrent_callers_sign_in_once(self, client, contact):
+        active = most_active = 0
         counter = threading.Lock()
 
-        def slow(response):
-            def call(*args, **kwargs):
+        def slow_token(request, context):
+            nonlocal active, most_active
+            with counter:
+                active += 1
+                most_active = max(most_active, active)
+            time.sleep(0.05)
+            with counter:
+                active -= 1
+            return {"token": "tok"}
+
+        contact.mock.post(LOGIN, json=slow_token)
+        threads = [threading.Thread(target=client.ensure_signed_in) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert most_active == 1
+        assert contact.sign_ins() == 1
+        assert client.session.electricity_contract == "2"
+
+    def test_concurrent_sign_ins_do_not_overlap(self, client, contact):
+        active = most_active = 0
+        counter = threading.Lock()
+
+        def slow(body):
+            def respond(request, context):
                 nonlocal active, most_active
                 with counter:
                     active += 1
@@ -761,33 +352,390 @@ class TestAuthenticate:
                 time.sleep(0.02)
                 with counter:
                     active -= 1
-                return response
+                return body
 
-            return call
+            return respond
 
-        token = _response(200, {"token": "tok"})
-        session = _response(200, {"session": "sess"})
-        mock_post.side_effect = lambda url, **kw: slow(
-            session if url.endswith("/refresh") else token
-        )()
-        mock_get.side_effect = slow(_response(200, _ACCOUNTS))
-
-        threads = [threading.Thread(target=api.login) for _ in range(3)]
+        contact.mock.post(LOGIN, json=slow({"token": "tok"}))
+        contact.mock.post(REFRESH, json=slow({"session": "sess"}))
+        contact.mock.get(CUSTOMER, json=slow(accounts(2)))
+        threads = [threading.Thread(target=client.sign_in) for _ in range(3)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
         assert most_active == 1
-        assert api._contractId == 2
+        assert contact.sign_ins() == 3
 
 
-class TestProbeDoesNotSignIn:
-    @patch("custom_components.contact_energy.api.requests.post")
-    def test_probe_with_old_token_and_502_does_not_sign_in(self, mock_post):
-        api = _aged_api(3600)
-        mock_post.return_value = _response(502)
-        with _fake_login(api) as login:
-            assert api._find_hourly_contract([10, 20]) == ""
-        login.assert_not_called()
-        assert mock_post.call_count == 2
+# ---------------------------------------------------------------------------
+# fetch_hourly_usage()
+# ---------------------------------------------------------------------------
+
+
+class TestFetchHourlyUsage:
+    def test_returns_the_points(self, client, contact):
+        payload = [{"date": "2026-05-01T00:00:00.000+12:00", "value": "1.5"}]
+        contact.mock.post(usage_url(2), json=payload)
+        assert client.fetch_hourly_usage(date(2026, 5, 1)) == payload
+
+    def test_signs_in_first_when_needed(self, client, contact):
+        contact.mock.post(usage_url(2), json=[])
+        client.fetch_hourly_usage(date(2026, 5, 1))
+        assert contact.sign_ins() == 1
+
+    def test_request_names_contract_account_day_and_interval(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(99999, account_id=88888))
+        usage = contact.mock.post(usage_url(99999), json=[])
+
+        client.fetch_hourly_usage(date(2026, 3, 5))
+
+        request = usage.last_request
+        assert request.path == "/usage/v2/99999"
+        assert request.qs == {
+            "ba": ["88888"],
+            "interval": ["hourly"],
+            "from": ["2026-03-05"],
+            "to": ["2026-03-05"],
+        }
+        assert request.headers["authorization"] == "tok"
+        assert request.headers["x-api-key"]
+
+    def test_ids_are_quoted_in_the_url(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts("a/b?c=d", account_id="1&x=2"))
+        usage = contact.mock.post(f"{URL_BASE}/usage/v2/a%2Fb%3Fc%3Dd", json=[])
+
+        client.fetch_hourly_usage(date(2026, 5, 1))
+
+        assert usage.called
+        assert usage.last_request.qs["ba"] == ["1&x=2"]
+        assert "x" not in usage.last_request.qs
+
+    def test_empty_answer_is_an_empty_list(self, client, contact):
+        contact.mock.post(usage_url(2), json=[])
+        assert client.fetch_hourly_usage(date(2026, 5, 1)) == []
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status_code": 500},
+            {"status_code": 404},
+            {"exc": requests.ConnectionError("https://secret/?ba=1")},
+            {"text": "not json"},
+            {"json": {"error": "x"}},
+        ],
+    )
+    def test_failures_raise_cannot_connect(self, client, contact, kwargs):
+        contact.mock.post(usage_url(2), **kwargs)
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(date(2026, 5, 1))
+
+    def test_network_error_text_is_not_logged(self, client, contact, caplog):
+        contact.mock.post(usage_url(2), exc=requests.ConnectionError("https://secret"))
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(date(2026, 5, 1))
+        assert "https://secret" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# fetch_gas_usage()
+# ---------------------------------------------------------------------------
+
+
+class TestFetchGasUsage:
+    @pytest.fixture(autouse=True)
+    def dual_fuel(self, contact):
+        contact.mock.get(CUSTOMER, json=accounts(10, 20))
+        # probe: electricity serves hourly usage, gas answers 502
+        contact.mock.post(usage_url(10), json=[{"value": "1"}])
+        contact.mock.post(usage_url(20), status_code=502)
+
+    def test_returns_the_points(self, client, contact):
+        payload = [{"date": "2025-07-01T00:00:00.000+12:00", "value": "733.543"}]
+        contact.mock.post(usage_url(20), json=payload)
+        assert client.fetch_gas_usage(date(2025, 7, 1), date(2026, 9, 1)) == payload
+
+    def test_request_names_gas_contract_dates_and_monthly(self, client, contact):
+        client.sign_in()
+        gas = contact.mock.post(usage_url(20), json=[])
+
+        client.fetch_gas_usage(date(2025, 7, 1), date(2026, 9, 1))
+
+        assert gas.last_request.path == "/usage/v2/20"
+        assert gas.last_request.qs == {
+            "ba": ["1"],
+            "interval": ["monthly"],
+            "from": ["2025-07-01"],
+            "to": ["2026-09-01"],
+        }
+
+    def test_empty_answer_is_an_empty_list(self, client, contact):
+        client.sign_in()
+        contact.mock.post(usage_url(20), json=[])
+        assert client.fetch_gas_usage(date(2025, 1, 1), date(2025, 2, 1)) == []
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status_code": 500},
+            {"exc": requests.ConnectionError("https://secret/?ba=1")},
+            {"text": "not json"},
+        ],
+    )
+    def test_failures_raise_cannot_connect(self, client, contact, kwargs):
+        client.sign_in()
+        contact.mock.post(usage_url(20), **kwargs)
+        with pytest.raises(CannotConnect):
+            client.fetch_gas_usage(date(2025, 1, 1), date(2025, 2, 1))
+
+    def test_no_gas_contract_makes_no_usage_request(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(10))
+        sent = contact.mock.call_count
+        with pytest.raises(NoAccount):
+            client.fetch_gas_usage(date(2025, 1, 1), date(2025, 2, 1))
+        urls = [r.path for r in contact.mock.request_history[sent:]]
+        assert not [u for u in urls if u.startswith("/usage/")]
+
+
+# ---------------------------------------------------------------------------
+# Retrying a usage request after signing in again
+# ---------------------------------------------------------------------------
+
+
+def respond_by_token(old_status=502, body=None):
+    """A usage endpoint that refuses the "old" token and serves any other."""
+    body = [{"value": "1"}] if body is None else body
+
+    def respond(request, context):
+        if request.headers["authorization"] == "old":
+            context.status_code = old_status
+            return None
+        return body
+
+    return respond
+
+
+class TestUsageRetry:
+    @pytest.mark.parametrize("status", [500, 502, 503, 401, 403])
+    def test_signs_in_again_and_retries_once(self, client, contact, status):
+        contact.tokens("old", "new")
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        usage = contact.mock.post(usage_url(2), json=respond_by_token(status))
+
+        assert client.fetch_hourly_usage(date(2026, 11, 20)) == [{"value": "1"}]
+        assert contact.sign_ins() == 2
+        assert usage.call_count == 2
+
+    def test_gas_is_retried_the_same_way(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(10, 20))
+        contact.mock.post(usage_url(10), json=[{"value": "1"}])
+        contact.mock.post(usage_url(20), status_code=502)
+        contact.tokens("old", "new")
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        contact.mock.post(usage_url(20), json=respond_by_token(502))
+
+        assert client.fetch_gas_usage(date(2025, 1, 1), date(2025, 2, 1)) == [
+            {"value": "1"}
+        ]
+        assert contact.sign_ins() == 2
+
+    @pytest.mark.parametrize("status", [502, 401])
+    def test_not_retried_right_after_signing_in(self, client, contact, status):
+        usage = contact.mock.post(usage_url(2), status_code=status)
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(date(2026, 11, 20))
+        assert contact.sign_ins() == 1
+        assert usage.call_count == 1
+
+    def test_persistent_502_signs_in_only_once(self, client, contact):
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        usage = contact.mock.post(usage_url(2), status_code=502)
+
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(date(2026, 11, 20))
+        assert contact.sign_ins() == 2
+        assert usage.call_count == 2
+
+    @pytest.mark.parametrize("status", [400, 404, 429])
+    def test_other_errors_are_not_retried(self, client, contact, status):
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        usage = contact.mock.post(usage_url(2), status_code=status)
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(date(2026, 11, 20))
+        assert usage.call_count == 1
+        assert contact.sign_ins() == 1
+
+    def test_network_error_is_not_retried(self, client, contact):
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        usage = contact.mock.post(usage_url(2), exc=requests.ConnectionError)
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(date(2026, 11, 20))
+        assert usage.call_count == 1
+
+    def test_old_token_is_renewed_before_the_request(self, client, contact):
+        contact.tokens("old", "new")
+        client.sign_in()
+        age(client, TOKEN_MAX_AGE + 1)
+        usage = contact.mock.post(usage_url(2), json=respond_by_token(200))
+
+        client.fetch_hourly_usage(date(2026, 11, 20))
+
+        assert usage.call_count == 1
+        assert usage.last_request.headers["authorization"] == "new"
+
+    def test_retry_uses_a_renewal_another_caller_already_made(self, client, contact):
+        stale = client.sign_in()
+        fresh = replace(stale, token="new", issued_at=time.monotonic())
+        client._session = fresh
+
+        assert client._renew(stale) is fresh
+        assert contact.sign_ins() == 1
+
+    def test_retry_signs_in_when_nobody_renewed(self, client, contact):
+        contact.tokens("old", "new")
+        stale = client.sign_in()
+        assert client._renew(stale).token == "new"
+
+
+# ---------------------------------------------------------------------------
+# Which contract is electricity: the probe made while signing in
+# ---------------------------------------------------------------------------
+
+
+def serving(request, context):
+    return [{"value": "1.5"}]
+
+
+class TestContractDetection:
+    def test_single_contract_is_electricity_and_not_probed(self, client, contact):
+        session = client.sign_in()
+        assert (session.electricity_contract, session.gas_contract) == ("2", None)
+        assert not [r for r in contact.mock.request_history if "/usage/" in r.path]
+
+    def test_listed_order_when_the_probe_finds_nothing(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(10, 20))
+        contact.mock.post(usage_url(10), status_code=502)
+        contact.mock.post(usage_url(20), status_code=502)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("10", "20")
+
+    def test_gas_listed_first_is_detected_by_the_probe(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(20, 10))
+        electricity = contact.mock.post(usage_url(10), json=serving)
+        contact.mock.post(usage_url(20), status_code=502)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("10", "20")
+        assert electricity.last_request.qs["interval"] == ["hourly"]
+        assert electricity.last_request.headers["authorization"] == "tok"
+
+    def test_all_probes_failing_keeps_listed_order(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(20, 10))
+        a = contact.mock.post(usage_url(20), status_code=502)
+        b = contact.mock.post(usage_url(10), status_code=502)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("20", "10")
+        assert a.call_count + b.call_count == 2
+
+    def test_empty_answer_does_not_count_as_electricity(self, client, contact):
+        """Electricity probe fails once, gas answers 200 with no data: no swap."""
+        contact.mock.get(CUSTOMER, json=accounts(10, 20))
+        contact.mock.post(usage_url(10), status_code=502)
+        contact.mock.post(usage_url(20), json=[])
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("10", "20")
+
+    @pytest.mark.parametrize("kwargs", [{"text": "not json"}, {"json": {"a": 1}}])
+    def test_unreadable_answer_does_not_count(self, client, contact, kwargs):
+        contact.mock.get(CUSTOMER, json=accounts(20, 10))
+        contact.mock.post(usage_url(20), **kwargs)
+        contact.mock.post(usage_url(10), status_code=502)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("20", "10")
+
+    def test_several_serving_contracts_keep_listed_order(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(20, 10))
+        contact.mock.post(usage_url(20), json=serving)
+        contact.mock.post(usage_url(10), json=serving)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("20", "10")
+
+    def test_network_error_falls_back_to_listed_order(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(10, 20))
+        contact.mock.post(usage_url(10), exc=requests.ConnectionError)
+        contact.mock.post(usage_url(20), exc=requests.ConnectionError)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("10", "20")
+
+    def test_malformed_second_contract_does_not_break_electricity(
+        self, client, contact
+    ):
+        contact.mock.get(
+            CUSTOMER,
+            json={"accounts": [{"id": 1, "contracts": [{"contractId": 10}, {}]}]},
+        )
+        session = client.sign_in()
+        assert (session.electricity_contract, session.gas_contract) == ("10", None)
+
+    def test_third_contract_is_ignored(self, client, contact):
+        contact.mock.get(CUSTOMER, json=accounts(30, 20, 10))
+        contact.mock.post(usage_url(10), json=serving)
+        contact.mock.post(usage_url(20), status_code=502)
+        contact.mock.post(usage_url(30), status_code=502)
+
+        session = client.sign_in()
+
+        assert (session.electricity_contract, session.gas_contract) == ("10", "30")
+
+    def test_session_is_not_changed_during_the_probe(self, client, contact):
+        """The refresh and backfill share the client; they must never see a
+        half-finished sign-in."""
+        first = client.sign_in()
+        seen = []
+
+        def probe(request, context):
+            seen.append(client.session)
+            context.status_code = 502
+
+        contact.mock.get(CUSTOMER, json=accounts(20, 10))
+        contact.mock.post(usage_url(20), json=probe)
+        contact.mock.post(usage_url(10), json=probe)
+
+        second = client.sign_in()
+
+        assert seen == [first, first]
+        assert client.session is second
+
+    @pytest.mark.parametrize("status", [401, 403, 500, 502])
+    def test_probe_never_signs_in(self, client, contact, status):
+        """Even with an old token around, a failing probe makes one request
+        per contract and no further sign-in."""
+        client.sign_in()
+        age(client, TOKEN_MAX_AGE + 1)
+        contact.mock.get(CUSTOMER, json=accounts(10, 20))
+        a = contact.mock.post(usage_url(10), status_code=status)
+        b = contact.mock.post(usage_url(20), status_code=status)
+
+        client.sign_in()
+
+        assert contact.sign_ins() == 2
+        assert (a.call_count, b.call_count) == (1, 1)
