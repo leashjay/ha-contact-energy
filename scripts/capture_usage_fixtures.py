@@ -77,16 +77,13 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     client = ContactEnergyClient(email, password)
-    print(f"Logging in as {email}...")
+    print("Logging in...")
     try:
-        session = client.sign_in()
+        client.sign_in()
     except ContactEnergyError as err:
         print(f"Login failed: {type(err).__name__}", file=sys.stderr)
         sys.exit(1)
-    print(
-        f"Logged in. Account: {session.account_id}  "
-        f"Contract: {session.electricity_contract}"
-    )
+    print("Logged in.")
 
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
