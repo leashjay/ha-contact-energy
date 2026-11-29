@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report security problems privately, not in a public issue. Use **Report a vulnerability** on the repository's [Security tab](https://github.com/leashjay/ha-contact-energy/security), which opens a private advisory that only the maintainer can see.
+Please report security problems privately, not in a public issue. Use **Report a vulnerability** on the repository's [Security tab](https://github.com/leashjay/ha-contact-energy/security), which opens a private advisory that only the maintainer can see. Security reports are looked at before anything else.
 
 Include what you found, how to reproduce it, and the version you tested. Once a fix is released, the advisory is published and you're credited unless you'd rather not be.
 
@@ -10,8 +10,21 @@ Include what you found, how to reproduce it, and the version you tested. Once a 
 
 Only the latest release gets security fixes. Update to it before reporting.
 
-## What the integration handles
+## How the integration handles your Contact Energy login
 
-- Your Contact Energy email address and password are stored in Home Assistant's config entry, like any other integration's credentials, and are only ever sent to Contact Energy's API (`api.contact-digital-prod.net`) over HTTPS.
-- The integration doesn't log your email address, password, login token or API responses.
-- `CONTACT_ENERGY_API_KEY` in `api.py` is the public key Contact's own web app uses, not a secret.
+Everyone who installs this integration runs it with their Contact Energy password, so these are the rules the code follows:
+
+- **Storage:** the email address and password are stored in Home Assistant's config entry (`/config/.storage/core.config_entries`), in plain text, like every Home Assistant integration's credentials. Contact has no long-lived token the integration could keep instead. Anyone with access to the Home Assistant files or an unencrypted backup can read them, so keep backups encrypted.
+- **Network:** the password is only sent to Contact Energy's API (`api.contact-digital-prod.net`) over HTTPS, to sign in. The sign-in token and session are only sent back to the same API, and only held in memory.
+- **Refused passwords:** once Contact refuses the password, the integration never sends it again; Home Assistant asks the user to sign in again. This avoids locking the Contact account with repeated attempts.
+- **Logs and errors:** the integration logs status codes, dates and error types only. It never logs the email address, password, token, session, account or contract numbers, or Contact's responses, at any log level. The config entry's title is "Contact Energy", not the email address, so Home Assistant's own setup messages don't include it either.
+- **Personal data:** from Contact's customer details the integration keeps only the account and contract numbers it needs to request usage. It never requests, stores or logs the premise address or other account details. Tests check this.
+- **What's shipped:** the release zip contains only the integration. It has no third-party Python dependencies (`requests` comes with Home Assistant).
+- **API key:** `API_KEYS` in `api.py` are the keys Contact's own website sends with every request (the `x-api-key` in its JavaScript). They identify the web app, not a user, and aren't secrets.
+
+## For contributors
+
+- Never commit `.env`, `config/` (the local Home Assistant's storage holds your login) or `raw_data/` (your real usage data). All are gitignored.
+- Test data must be made up. Don't paste real responses, account numbers or addresses into tests, issues or pull requests.
+- Don't add logging of responses, exception text from requests, or any field of the login. If you add Home Assistant diagnostics, redact the email, password, token, session and account and contract numbers with `async_redact_data`.
+- Releases are built by the release workflow from tags on `main`; tags and published releases can't be changed (see [MAINTAINING.md](MAINTAINING.md)).
