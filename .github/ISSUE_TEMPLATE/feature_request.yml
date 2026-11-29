@@ -1,38 +1,32 @@
----
-name: "Feature request"
-description: "Suggest an improvement or new feature for the Contact Energy integration"
-labels: "enhancement"
+name: Feature request
+description: Suggest an improvement or something new
+labels: ["enhancement", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Before opening a request, please check the [existing feature requests](https://github.com/leashjay/ha-contact-energy/issues?q=is%3Aissue+label%3Aenhancement) and the [future scope](https://github.com/leashjay/ha-contact-energy#future-scope) section of the README — your idea may already be tracked.
+        Thanks for the idea. This integration is maintained in spare time: requests are read in periodic batches, so a reply can take a few weeks, and not every request can be taken on.
 
-  - type: checkboxes
-    attributes:
-      label: Checklist
-      options:
-        - label: I have searched existing issues and the README future scope, and this is not already tracked.
-          required: true
-        - label: This request covers a single feature (open separate issues for separate features).
-          required: true
+        Check the [roadmap](https://github.com/leashjay/ha-contact-energy#roadmap) and [existing requests](https://github.com/leashjay/ha-contact-energy/issues?q=is%3Aissue+label%3Aenhancement) first: it may already be planned.
 
   - type: textarea
+    id: problem
     attributes:
-      label: Problem or motivation
-      description: "What problem does this solve, or what would it enable?"
-      placeholder: "e.g. I'd like to track off-peak dollar costs separately so I can see savings from my free hours plan."
+      label: What would this let you do?
+      placeholder: "For example: see how much my free power hours save each month."
     validations:
       required: true
 
   - type: textarea
+    id: proposal
     attributes:
-      label: Proposed solution
-      description: "Describe what you'd like to see — a new sensor, config option, dashboard card, etc."
+      label: What would you like to see?
+      description: A new statistic, a setting, a change to how something works.
     validations:
       required: true
 
   - type: textarea
+    id: context
     attributes:
-      label: Additional context
-      description: "Screenshots, API docs, links to similar integrations, or anything else that would help."
+      label: Anything else?
+      description: Screenshots, links to similar integrations, or details from the Contact Energy website.
