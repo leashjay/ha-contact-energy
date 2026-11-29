@@ -944,15 +944,17 @@ class TestHistoryAfterSetup:
         rows = await recorded(hass, KWH_STATISTIC_ID)
         assert [v for _, v in rows[-61:]] == [float(n) for n in range(1, 62)]
 
-    async def test_a_partial_backfill_is_caught_up_straight_away(self, hass):
-        """Without the catch-up refresh, the backfill's totals ended above
-        the setup refresh's, which started at 0: a negative step."""
+    async def test_a_failed_backfill_writes_nothing_and_reruns_next_start(self, hass):
+        """Its totals would end above those the setup refresh wrote, which
+        started at 0: a negative step that nothing would fix."""
         client = FakeClient()
         client.hourly = daily(*days_back(90))
         client.fail_once = {TODAY - timedelta(days=40)}
 
         await setup_then_history(make_coordinator(hass, client, usage_days=90))
+        await assert_continuous(hass, days_back(RECENT_DAYS))
 
+        await setup_then_history(make_coordinator(hass, client, usage_days=90))
         await assert_continuous(hass, days_back(90))
 
     async def test_no_catch_up_after_a_complete_backfill(self, hass):
@@ -974,9 +976,91 @@ class TestHistoryAfterSetup:
 # ---------------------------------------------------------------------------
 
 
+async def totals_never_drop(hass):
+    sums = [v for _, v in await recorded(hass, KWH_STATISTIC_ID)]
+    assert sums == sorted(sums)
+
+
 @pytest.mark.usefixtures("nz")
 class TestFailingDays:
-    async def test_failures_before_any_day_succeeds_are_skipped(self, hass, caplog):
+    async def test_raising_the_days_with_a_failing_day_leaves_history_alone(self, hass):
+        """Review scenario A: 20 days recorded, raised to 50, and the day 40
+        days back fails. Writing the 10 days before it would end above the
+        recorded totals (a negative step) and the backfill would never rerun."""
+        client = FakeClient()
+        client.hourly = daily(*days_back(50))
+        await setup_then_history(make_coordinator(hass, client, usage_days=20))
+        before = await recorded(hass, KWH_STATISTIC_ID)
+
+        client.errors[TODAY - timedelta(days=40)] = CannotConnect()
+        for _ in range(2):
+            await setup_then_history(make_coordinator(hass, client, usage_days=50))
+            assert await recorded(hass, KWH_STATISTIC_ID) == before
+
+        del client.errors[TODAY - timedelta(days=40)]
+        await setup_then_history(make_coordinator(hass, client, usage_days=50))
+        await assert_continuous(hass, days_back(50))
+
+    async def test_a_day_failing_on_many_runs_is_written_once_it_recovers(
+        self, hass, caplog
+    ):
+        """Review scenario B: nothing is skipped for good after an outage."""
+        client = FakeClient()
+        days = days_back(40)
+        client.hourly = daily(*days)
+        coordinator = make_coordinator(hass, client, usage_days=40)
+        await setup_then_history(coordinator)
+        bad = TODAY - timedelta(days=3)
+        client.errors[bad] = CannotConnect()
+        caplog.clear()
+
+        for _ in range(4):
+            with pytest.raises(UpdateFailed):
+                await coordinator._async_update_data()
+        assert caplog.text.count(f"Couldn't fetch usage for {bad}") == 4
+        await assert_continuous(hass, days)
+
+        client.hourly[bad] = [hour_point(bad, 0, "5.0")]
+        del client.errors[bad]
+        await coordinator._async_update_data()
+        rows = await recorded(hass, KWH_STATISTIC_ID)
+        # 37 before it, then 5 on the recovered day, then 1 a day.
+        assert [v for _, v in rows][-3:] == [42.0, 43.0, 44.0]
+        await totals_never_drop(hass)
+
+    async def test_a_failing_day_blocks_the_days_after_it(self, hass):
+        client = FakeClient()
+        days = days_back(RECENT_DAYS)
+        client.hourly = daily(*days)
+        await make_coordinator(
+            hass, client, usage_days=RECENT_DAYS
+        )._async_update_data()
+        client.hourly = daily(*days, value="9.0")
+        client.errors[days[3]] = CannotConnect()
+
+        with pytest.raises(UpdateFailed):
+            await make_coordinator(
+                hass, client, usage_days=RECENT_DAYS
+            )._async_update_data()
+
+        # Recorded days after it exist, so nothing is rewritten.
+        await assert_continuous(hass, days)
+
+    async def test_days_before_a_failure_are_written_when_nothing_follows(self, hass):
+        """Fresh install: nothing later would be left inconsistent."""
+        client = FakeClient()
+        days = days_back(RECENT_DAYS)
+        client.hourly = daily(*days)
+        client.errors[days[3]] = CannotConnect()
+
+        with pytest.raises(UpdateFailed):
+            await make_coordinator(
+                hass, client, usage_days=RECENT_DAYS
+            )._async_update_data()
+
+        await assert_continuous(hass, days[:3])
+
+    async def test_leading_failures_are_skipped_for_a_new_account(self, hass, caplog):
         """E.g. days before the contract started, if Contact errors for them."""
         client = FakeClient()
         days = days_back(RECENT_DAYS)
@@ -990,60 +1074,48 @@ class TestFailingDays:
         await assert_continuous(hass, days[2:])
         assert caplog.text.count("didn't return usage for 2 day(s)") == 1
 
-    async def test_every_day_failing_fails_the_refresh(self, hass):
+    async def test_leading_failures_block_when_history_exists_before(self, hass):
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [
+                (
+                    contact_midnight(TODAY - timedelta(days=RECENT_DAYS))
+                    - timedelta(hours=1),
+                    5.0,
+                )
+            ],
+        )
         client = FakeClient()
-        client.errors.update({d: CannotConnect() for d in days_back(RECENT_DAYS)})
+        days = days_back(RECENT_DAYS)
+        client.hourly = daily(*days)
+        client.errors[days[0]] = CannotConnect()
+
         with pytest.raises(UpdateFailed):
             await make_coordinator(
                 hass, client, usage_days=RECENT_DAYS
             )._async_update_data()
 
-    async def test_an_old_day_failing_on_three_runs_stops_blocking(self, hass, caplog):
+        assert client.days == days[:1]
+        assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == [5.0]
+
+    async def test_stops_after_three_failed_requests(self, hass):
+        """Contact is down: don't walk a whole year of days."""
         client = FakeClient()
-        days = days_back(20)
-        bad = days[5]
-        client.hourly = daily(*days)
-        client.errors[bad] = CannotConnect()
-        coordinator = make_coordinator(hass, client, usage_days=20)
+        client.errors.update({d: CannotConnect() for d in days_back(365)})
 
-        for _ in range(2):
-            with pytest.raises(CannotConnect):
-                await coordinator._async_refresh_electricity(days[0], 20)
-            assert len(await recorded(hass, KWH_STATISTIC_ID)) == 5
-        await coordinator._async_refresh_electricity(days[0], 20)
+        coordinator = make_coordinator(hass, client, usage_days=365)
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+        assert len(client.days) == 3
+        await coordinator.async_load_history()
+        assert len(client.days) == 6
 
-        good = [d for d in days if d != bad]
-        await assert_continuous(hass, good)
-        assert f"failed to return usage for {bad} 3 times" in caplog.text
-
-    async def test_failures_only_count_once_per_run_and_reset_on_success(self, hass):
+    async def test_every_day_failing_fails_the_refresh(self, hass):
         client = FakeClient()
-        days = days_back(20)
-        client.hourly = daily(*days)
-        client.errors[days[5]] = CannotConnect()
-        coordinator = make_coordinator(hass, client, usage_days=20)
-        for _ in range(2):
-            with pytest.raises(CannotConnect):
-                await coordinator._async_refresh_electricity(days[0], 20)
-        del client.errors[days[5]]
-        await coordinator._async_refresh_electricity(days[0], 20)
-        assert coordinator._day_failures == {}
-
-        client.errors[days[5]] = CannotConnect()
-        with pytest.raises(CannotConnect):
-            await coordinator._async_refresh_electricity(days[0], 20)
-
-    async def test_a_recent_day_keeps_blocking(self, hass):
-        """Recent days may simply not be published yet: never skip them."""
-        client = FakeClient()
-        days = days_back(RECENT_DAYS)
-        client.hourly = daily(*days)
-        client.errors[days[3]] = CannotConnect()
-        coordinator = make_coordinator(hass, client, usage_days=RECENT_DAYS)
-        for _ in range(4):
-            with pytest.raises(UpdateFailed):
-                await coordinator._async_update_data()
-        await assert_continuous(hass, days[:3])
+        client.errors.update({d: CannotConnect() for d in days_back(2)})
+        with pytest.raises(UpdateFailed):
+            await make_coordinator(hass, client, usage_days=2)._async_update_data()
 
     async def test_a_refused_password_is_never_skipped(self, hass):
         client = FakeClient()

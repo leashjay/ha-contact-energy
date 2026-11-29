@@ -80,9 +80,9 @@ BACKFILL_CHECK_DAYS = 7
 # rest. Keeps one update from making hundreds of requests.
 MAX_GAP_DAYS_PER_REFRESH = 31
 
-# A day that is no longer recent and has failed on this many separate runs is
-# treated as having no usage, so it stops blocking the days after it.
-MAX_DAY_FAILURES = 3
+# A run stops once this many of its first requests have all failed: Contact
+# is probably down, so there's no point walking up to a year of days.
+MAX_FAILURES_BEFORE_STOPPING = 3
 
 _ELECTRICITY_IDS = {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID, OFFPEAK_KWH_STATISTIC_ID}
 _GAS_IDS = {GAS_KWH_STATISTIC_ID, GAS_DOLLAR_STATISTIC_ID}
@@ -156,8 +156,6 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         self._fill_gaps = False
         # Whether the last refresh stopped short of yesterday to cap its size.
         self._gap_remaining = False
-        # Failed runs per day, for days that keep failing.
-        self._day_failures: dict[date, int] = {}
 
     async def _async_update_data(self) -> None:
         """Refresh the last few days of electricity, then gas."""
@@ -314,20 +312,22 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
     ) -> None:
         """Fetch `days` days of hourly usage from first_day and rewrite those hours.
 
-        Days that fail before any day of the run succeeds have nothing before
-        them to keep consistent, so they are skipped. After that, a failed
-        day stops the run: the days before it are written and the error is
-        raised, and nothing after it is written, so the running totals never
-        skip a day. A day that is no longer recent and has failed on
-        MAX_DAY_FAILURES runs is treated as having no usage instead, so a day
-        Contact can never return doesn't block the days after it.
+        A day that fails stops the run, and the error is raised; nothing is
+        skipped, so a day that keeps failing holds up the days after it
+        rather than leaving a hole. The days before it are written only if
+        nothing is recorded from the failed day on: otherwise the later,
+        already recorded totals would no longer follow on from them. The one
+        exception is days at the very start of a new account's history
+        (nothing recorded before this run): those that fail before any day
+        succeeds are skipped. If the first few requests all fail, Contact is
+        probably down and the run stops there.
         """
-        recent_start = contact_today() - timedelta(days=RECENT_DAYS)
         raw: list[dict[str, Any]] = []
         fetched_a_day = False
         skipped: list[date] = []
-        first_error: ContactEnergyError | None = None
         failure: ContactEnergyError | None = None
+        failed_day: date | None = None
+        history_starts_here: bool | None = None
         for i in range(days):
             day = first_day + timedelta(days=i)
             if i > 0:
@@ -345,42 +345,55 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                     self.client.fetch_hourly_usage, day
                 )
             except InvalidAuth as err:
-                failure = err
+                failure, failed_day = err, day
                 break
             except ContactEnergyError as err:
-                failures = self._day_failures[day] = self._day_failures.get(day, 0) + 1
-                if not fetched_a_day:
-                    skipped.append(day)
-                    first_error = first_error or err
-                    continue
-                if day < recent_start and failures >= MAX_DAY_FAILURES:
-                    _LOGGER.warning(
-                        "Contact Energy has failed to return usage for %s %d times; "
-                        "treating it as a day without usage",
-                        day,
-                        failures,
-                    )
-                    continue
-                failure = err
+                if not fetched_a_day and i + 1 < MAX_FAILURES_BEFORE_STOPPING:
+                    if history_starts_here is None:
+                        history_starts_here = (
+                            await async_last_recorded_before(
+                                self.hass, KWH_STATISTIC_ID, contact_midnight(first_day)
+                            )
+                            is None
+                        )
+                    if history_starts_here:
+                        skipped.append(day)
+                        failure = err
+                        continue
+                _LOGGER.warning(
+                    "Couldn't fetch usage for %s; it and the days after it will be "
+                    "tried again at the next update",
+                    day,
+                )
+                failure, failed_day = err, day
                 break
-            self._day_failures.pop(day, None)
             fetched_a_day = True
+            failure = None
             raw.extend(day_raw)
 
-        if skipped:
-            if not fetched_a_day and failure is None:
-                failure = first_error
-            elif fetched_a_day:
-                _LOGGER.warning(
-                    "Contact Energy didn't return usage for %d day(s) from %s; "
-                    "skipped them",
-                    len(skipped),
-                    skipped[0],
-                )
-        if points := parse_hourly_points(raw):
+        if skipped and fetched_a_day:
+            _LOGGER.warning(
+                "Contact Energy didn't return usage for %d day(s) from %s, before "
+                "the first day it did; skipped them",
+                len(skipped),
+                skipped[0],
+            )
+        points = parse_hourly_points(raw)
+        if points and (
+            failed_day is None or not await self._async_recorded_from(failed_day)
+        ):
             await self._async_write_electricity(points)
         if failure is not None:
             raise failure
+
+    async def _async_recorded_from(self, day: date) -> bool:
+        """Return whether any electricity hour from the start of `day` on is recorded."""
+        return await async_recorded_between(
+            self.hass,
+            KWH_STATISTIC_ID,
+            contact_midnight(day),
+            contact_midnight(contact_today() + timedelta(days=2)),
+        )
 
     async def _async_write_electricity(self, points: list[HourlyPoint]) -> None:
         """Rewrite the hours from the earliest point on, continuing the totals.
