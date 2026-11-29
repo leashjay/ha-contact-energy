@@ -1,29 +1,94 @@
 """Support for Contact Energy."""
 
+from __future__ import annotations
+
+import logging
+
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 
-PLATFORMS: list[str] = ["sensor"]
+from .api import ContactEnergyClient
+from .const import DOMAIN, TITLE
+from .coordinator import ContactEnergyConfigEntry, ContactEnergyCoordinator
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS: list[Platform] = [Platform.SENSOR]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Contact Energy from a config entry."""
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ContactEnergyConfigEntry
+) -> bool:
+    """Set up Contact Energy from a config entry.
+
+    The first refresh signs in and loads the last few days. If Contact can't
+    be reached, Home Assistant retries setup later; if it refuses the
+    password, Home Assistant asks the user to sign in again. Older history,
+    and any days missed while Home Assistant was off, load in the background.
+    """
+    _warn_if_several_entries(hass)
+    client = ContactEnergyClient(entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
+    coordinator = ContactEnergyCoordinator(hass, entry, client)
+    await coordinator.async_config_entry_first_refresh()
+    entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_create_background_task(
+        hass, coordinator.async_load_history(), name=f"{DOMAIN}_usage_backfill"
+    )
     return True
 
 
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload the entry when options change.
-
-    Sensors fetch a fixed window (`usage_days`) on every poll, so reloading
-    on an options change (e.g. a larger "days of history") immediately
-    re-fetches and backfills the new range instead of waiting for the next
-    scheduled update.
-    """
-    await hass.config_entries.async_reload(entry.entry_id)
-
-
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload a config entry."""
+async def async_unload_entry(
+    hass: HomeAssistant, entry: ContactEnergyConfigEntry
+) -> bool:
+    """Unload a config entry; the backfill task is cancelled with it."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate an entry created by an older version.
+
+    1.1 → 1.2: entity unique IDs and the entry title contained the email
+    address. The unique IDs move to the entry ID, keeping each entity's
+    entity ID, name and history; a title that is just the email becomes
+    "Contact Energy".
+    """
+    if entry.version > 1:
+        return False
+    if entry.version == 1 and entry.minor_version < 2:
+        email = str(entry.data.get(CONF_EMAIL, ""))
+        old_id = f"{DOMAIN}_{email.lower()}"
+        new_ids = {
+            old_id: f"{entry.entry_id}_electricity",
+            f"{old_id}_gas": f"{entry.entry_id}_gas",
+        }
+
+        @callback
+        def _migrate(entity: er.RegistryEntry) -> dict[str, str] | None:
+            if (new_id := new_ids.get(entity.unique_id)) is None:
+                return None
+            return {"new_unique_id": new_id}
+
+        await er.async_migrate_entries(hass, entry.entry_id, _migrate)
+        if email and entry.title == email:
+            hass.config_entries.async_update_entry(entry, title=TITLE, minor_version=2)
+        else:
+            hass.config_entries.async_update_entry(entry, minor_version=2)
+        _LOGGER.debug("Migrated config entry to version 1.2")
+    return True
+
+
+@callback
+def _warn_if_several_entries(hass: HomeAssistant) -> None:
+    """Warn when entries created before single-entry was enforced are still set up."""
+    entries = hass.config_entries.async_entries(
+        DOMAIN, include_ignore=False, include_disabled=False
+    )
+    if len(entries) > 1:
+        _LOGGER.warning(
+            "%d Contact Energy entries are set up. They all write the same "
+            "statistics and overwrite each other's usage; delete all but one",
+            len(entries),
+        )

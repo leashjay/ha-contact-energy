@@ -3,36 +3,44 @@
         "step": {
             "user": {
                 "title": "Contact Energy",
-                "description": "Enter your Contact Energy account credentials. \"Days of usage history\" is a one-time historical backfill target — recent days are kept up to date automatically afterwards, regardless of this value.",
+                "description": "Sign in with the email address and password you use for Contact Energy's website or app. The last 7 days load during setup; older history loads in the background.",
                 "data": {
                     "email": "Email address",
                     "password": "Password",
-                    "usage_days": "Days of usage history to backfill",
-                    "enable_gas": "Enable gas usage tracking",
-                    "gas_price_per_kwh": "Gas price per kWh ($) — leave at 0 to skip gas cost tracking"
+                    "usage_days": "Days of usage history",
+                    "enable_gas": "Track gas usage",
+                    "gas_price_per_kwh": "Gas price per kWh ($), or 0 to skip gas cost"
+                }
+            },
+            "reauth_confirm": {
+                "title": "Sign in to Contact Energy again",
+                "description": "Contact Energy refused the saved password. Enter your current Contact Energy password.",
+                "data": {
+                    "password": "Password"
                 }
             }
         },
         "error": {
             "invalid_auth": "Invalid email address or password.",
             "no_account": "Signed in, but no Contact Energy account with a contract was found on this login.",
-            "cannot_connect": "Unable to connect to the Contact Energy API. Check your internet connection.",
+            "cannot_connect": "Contact Energy couldn't be reached or is having problems. Try again later.",
             "unknown": "Unexpected error. Check the Home Assistant log for details."
         },
         "abort": {
             "already_configured": "This Contact Energy account is already configured.",
-            "single_instance_allowed": "Contact Energy is already set up. Only one Contact Energy login is supported."
+            "single_instance_allowed": "Contact Energy is already set up. Only one Contact Energy login is supported.",
+            "reauth_successful": "Signed in again. Usage updates will continue."
         }
     },
     "options": {
         "step": {
             "init": {
                 "title": "Contact Energy options",
-                "description": "Change how much usage history to backfill, or enable gas tracking. \"Days of usage history\" is a one-time backfill target, not how much is fetched on each update — recent days are kept up to date automatically regardless of this value. Increasing it re-fetches the extra history in the background.",
+                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days. Gas cost is recalculated for the last 24 months when the price changes.",
                 "data": {
-                    "usage_days": "Days of usage history to backfill",
-                    "enable_gas": "Enable gas usage tracking",
-                    "gas_price_per_kwh": "Gas price per kWh ($) — leave at 0 to skip gas cost tracking"
+                    "usage_days": "Days of usage history",
+                    "enable_gas": "Track gas usage",
+                    "gas_price_per_kwh": "Gas price per kWh ($), or 0 to skip gas cost"
                 }
             }
         }

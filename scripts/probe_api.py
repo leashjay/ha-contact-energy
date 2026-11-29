@@ -9,8 +9,16 @@ from pathlib import Path
 
 import requests
 
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from custom_components.contact_energy.api import (  # noqa: E402
+    CONTACT_ENERGY_API_KEY,
+    URL_BASE,
+)
+
 # Load .env from repo root if present
-env_file = Path(__file__).parent.parent / ".env"
+env_file = REPO / ".env"
 if env_file.exists():
     for line in env_file.read_text().splitlines():
         line = line.strip()
@@ -28,9 +36,7 @@ if not EMAIL or not PASSWORD:
     )
     sys.exit(1)
 
-URL_BASE = "https://api.contact-digital-prod.net"
-API_KEY = "z840P4lQCH9TqcjC9L2pP157DZcZJMcr5tVQCvyx"
-HEADERS_BASE = {"x-api-key": API_KEY}
+HEADERS_BASE = {"x-api-key": CONTACT_ENERGY_API_KEY}
 
 
 def step(label):
@@ -53,7 +59,7 @@ r = requests.post(
 )
 print(f"Status: {r.status_code}")
 if r.status_code != 200:
-    print(f"FAILED: {r.text}")
+    print("FAILED")
     sys.exit(1)
 login_data = r.json()
 api_token = login_data.get("token", "")
@@ -69,7 +75,7 @@ r = requests.post(
 )
 print(f"Status: {r.status_code}")
 if r.status_code != 200:
-    print(f"FAILED: {r.text}")
+    print("FAILED")
     sys.exit(1)
 refresh_data = r.json()
 api_session = refresh_data.get("session", "")
@@ -84,7 +90,7 @@ r = requests.get(
 )
 print(f"Status: {r.status_code}")
 if r.status_code != 200:
-    print(f"FAILED: {r.text}")
+    print("FAILED")
     sys.exit(1)
 customer_data = r.json()
 print("Top-level fields:", list(customer_data.keys()))
@@ -97,7 +103,7 @@ if not accounts:
 
 account_id = accounts[0]["id"]
 contract_id = accounts[0]["contracts"][0]["contractId"]
-print(f"Using account_id={account_id}, contract_id={contract_id}")
+print("Using the first account and its first contract")
 
 # --- Get usage (yesterday) ---
 # API has a ~2-day lag; yesterday typically returns empty
@@ -117,7 +123,7 @@ r = requests.post(
 )
 print(f"Status: {r.status_code}")
 if r.status_code != 200:
-    print(f"FAILED: {r.text}")
+    print("FAILED")
     sys.exit(1)
 
 usage_data = r.json()

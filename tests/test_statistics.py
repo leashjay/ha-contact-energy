@@ -1,0 +1,435 @@
+"""Tests for parsing usage points and reading/writing statistics."""
+
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from unittest.mock import patch
+
+import pytest
+from homeassistant.components.recorder.models import StatisticMeanType
+from homeassistant.components.recorder.statistics import (
+    get_metadata,
+    statistics_during_period,
+)
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+)
+
+from custom_components.contact_energy.const import (
+    DOLLAR_STATISTIC_ID,
+    KWH_STATISTIC_ID,
+    MAX_USAGE_DAYS,
+    OFFPEAK_KWH_STATISTIC_ID,
+)
+from custom_components.contact_energy.statistics import (
+    BASELINE_LOOKBACK,
+    LONG_LOOKBACK,
+    GasPoint,
+    HourlyPoint,
+    async_baseline_sums,
+    async_last_recorded_before,
+    async_publish,
+    async_recorded_between,
+    cumulative,
+    currency_of,
+    electricity_statistics,
+    parse_gas_points,
+    parse_hourly_points,
+)
+
+from .conftest import HA_FIXTURES
+
+ZERO = {KWH_STATISTIC_ID: 0.0, DOLLAR_STATISTIC_ID: 0.0, OFFPEAK_KWH_STATISTIC_ID: 0.0}
+
+
+def point(value, offpeak="0.12", dollars="0.10", date="2026-05-01T00:00:00.000+1200"):
+    return {
+        "date": date,
+        "value": value,
+        "offpeakValue": offpeak,
+        "dollarValue": dollars,
+        "currency": "NZD",
+    }
+
+
+def gas_point(value, date="2025-07-01T00:00:00.000+1200"):
+    return {
+        "date": date,
+        "value": value,
+        "dollarValue": None,
+        "offpeakValue": "0.00",
+        "currency": "NZD",
+    }
+
+
+def sums(stats):
+    return [s["sum"] for s in stats]
+
+
+def totals(raw, baselines=ZERO):
+    """Running totals (kWh, cost, off-peak kWh) for raw hourly points."""
+    kwh, dollars, offpeak = electricity_statistics(parse_hourly_points(raw), baselines)
+    return sums(kwh), sums(dollars), sums(offpeak)
+
+
+# ---------------------------------------------------------------------------
+# Hourly electricity points
+# ---------------------------------------------------------------------------
+
+
+class TestParseHourlyPoints:
+    def test_reads_a_point(self):
+        (p,) = parse_hourly_points([point("1.5", offpeak="0.5", dollars="0.30")])
+        assert p == HourlyPoint(
+            start=datetime(2026, 5, 1, tzinfo=p.start.tzinfo),
+            kwh=1.5,
+            dollars=0.30,
+            offpeak_kwh=0.5,
+            currency="NZD",
+        )
+        assert p.start.utcoffset() == timedelta(hours=12)
+
+    @pytest.mark.parametrize("value", [None, "", 0])
+    def test_hours_without_usage_are_skipped(self, value):
+        assert parse_hourly_points([point(value)]) == []
+
+    def test_unreadable_points_are_skipped_not_fatal(self, caplog):
+        points = parse_hourly_points(
+            [
+                {"date": "not a date", "value": "1.0", "offpeakValue": "0.00"},
+                {"date": "2026-05-01T00:00:00.000+1200", "value": "abc"},
+                {
+                    "date": "2026-05-01T00:00:00.000+1200",
+                    "value": "1",
+                    "dollarValue": "x",
+                },
+                {"value": "1"},
+                "not a dict",
+                None,
+                point("2.0", offpeak="0.00"),
+            ]
+        )
+        assert [p.kwh for p in points] == [2.0]
+        assert "could not be read" in caplog.text
+
+    def test_null_dollar_value_means_a_free_hour(self):
+        (p,) = parse_hourly_points([point("1.0", dollars=None)])
+        assert p.dollars is None
+
+    @pytest.mark.parametrize("offpeak", [None, "", "0.00"])
+    def test_missing_offpeak_value_is_zero(self, offpeak):
+        (p,) = parse_hourly_points([point("1.0", offpeak=offpeak)])
+        assert p.offpeak_kwh == 0.0
+
+
+class TestElectricityTotals:
+    def test_paid_energy_goes_to_kwh(self):
+        kwh, _, _ = totals([point("2.0", offpeak="0.00"), point("3.0", offpeak="0.00")])
+        assert kwh == pytest.approx([2.0, 5.0])
+
+    def test_offpeak_kwh_goes_to_offpeak_as_well_as_kwh(self):
+        """offpeakValue is the off-peak-priced part of each hour: tracked as a
+        subset, in addition to (not instead of) the main totals."""
+        kwh, _, offpeak = totals(
+            [point("1.5", offpeak="1.5"), point("2.5", offpeak="2.5")]
+        )
+        assert kwh == pytest.approx([1.5, 4.0])
+        assert offpeak == pytest.approx([1.5, 4.0])
+
+    def test_dollars_accumulate_for_paid_hours(self):
+        _, dollars, _ = totals(
+            [point("1.0", dollars="0.50"), point("2.0", dollars="1.00")]
+        )
+        assert dollars == pytest.approx([0.50, 1.50])
+
+    def test_free_hour_has_no_cost_entry(self):
+        """dollarValue: null means genuinely free: no cost to record, but the
+        kWh still count."""
+        kwh, dollars, offpeak = totals([point("3.0", offpeak="3.0", dollars=None)])
+        assert kwh == pytest.approx([3.0])
+        assert dollars == []
+        assert offpeak == pytest.approx([3.0])
+
+    def test_offpeak_hour_with_a_price_still_counts_towards_cost(self):
+        kwh, dollars, offpeak = totals([point("3.0", offpeak="3.0")])
+        assert (kwh, dollars, offpeak) == (
+            pytest.approx([3.0]),
+            pytest.approx([0.10]),
+            pytest.approx([3.0]),
+        )
+
+    def test_hours_without_offpeak_have_no_offpeak_entry(self):
+        _, _, offpeak = totals(
+            [point("1.0", offpeak=None), point("1.0", offpeak="0.00")]
+        )
+        assert offpeak == []
+
+    def test_running_sums_are_cumulative(self):
+        kwh, _, _ = totals([point(v, offpeak="0.00") for v in ("1.0", "2.0", "3.0")])
+        assert kwh == pytest.approx([1.0, 3.0, 6.0])
+
+    def test_skipped_hours_add_nothing(self):
+        kwh, _, _ = totals([point(None), point("2.0", offpeak="0.00")])
+        assert kwh == pytest.approx([2.0])
+
+    def test_totals_continue_from_the_baselines(self):
+        baselines = {
+            KWH_STATISTIC_ID: 500.0,
+            DOLLAR_STATISTIC_ID: 90.0,
+            OFFPEAK_KWH_STATISTIC_ID: 7.0,
+        }
+        kwh, dollars, offpeak = totals([point("2.0", offpeak="1.0")], baselines)
+        assert (kwh, dollars, offpeak) == (
+            pytest.approx([502.0]),
+            pytest.approx([90.10]),
+            pytest.approx([8.0]),
+        )
+
+    def test_each_entry_starts_at_its_hour(self):
+        raw = [
+            point("1", date="2026-05-01T00:00:00.000+1200"),
+            point("1", date="2026-05-01T01:00:00.000+1200"),
+        ]
+        kwh, _, _ = electricity_statistics(parse_hourly_points(raw), ZERO)
+        assert [s["start"].hour for s in kwh] == [0, 1]
+
+
+class TestCurrency:
+    def test_read_from_the_points(self):
+        raw = [dict(point("1.0"), currency="AUD")]
+        assert currency_of(parse_hourly_points(raw)) == "AUD"
+
+    def test_last_named_currency_wins(self):
+        raw = [dict(point("1"), currency="AUD"), dict(point("1"), currency=None)]
+        assert currency_of(parse_hourly_points(raw)) == "AUD"
+
+    def test_defaults_to_nzd(self):
+        assert currency_of([]) == "NZD"
+
+
+# ---------------------------------------------------------------------------
+# Monthly gas points
+# ---------------------------------------------------------------------------
+
+
+class TestGasPoints:
+    def test_null_dollar_value_does_not_matter(self):
+        """Regression: gas points always have dollarValue: null."""
+        (p,) = parse_gas_points([gas_point("733.543")])
+        assert p.kwh == pytest.approx(733.543)
+
+    def test_sorted_by_date(self):
+        points = parse_gas_points(
+            [
+                gas_point("150.0", date="2025-08-01T00:00:00.000+1200"),
+                gas_point("100.0", date="2025-07-01T00:00:00.000+1200"),
+            ]
+        )
+        assert [p.kwh for p in points] == [100.0, 150.0]
+
+    @pytest.mark.parametrize("value", [None, "", "0", 0])
+    def test_months_without_usage_are_skipped(self, value):
+        assert parse_gas_points([gas_point(value)]) == []
+
+    def test_unreadable_points_are_skipped(self):
+        points = parse_gas_points(
+            [
+                {"value": "5"},
+                {"date": "nope", "value": "5"},
+                {"date": "2025-07-01T00:00:00.000+1200", "value": "abc"},
+                "not a dict",
+                gas_point("40"),
+            ]
+        )
+        assert [p.kwh for p in points] == [40.0]
+
+    def test_currency(self):
+        points = [GasPoint(start=datetime.now(UTC), kwh=1.0, currency="NZD")]
+        assert currency_of(points) == "NZD"
+
+
+class TestCumulative:
+    def test_running_total_from_baseline(self):
+        start = datetime(2025, 7, 1, tzinfo=UTC)
+        stats = cumulative([(start, 100.0), (start + timedelta(days=31), 150.0)], 500.0)
+        assert sums(stats) == pytest.approx([600.0, 750.0])
+        assert stats[0]["start"] == start
+
+    def test_nothing_in_nothing_out(self):
+        assert cumulative([], 5.0) == []
+
+
+# ---------------------------------------------------------------------------
+# Reading and writing the recorder
+# ---------------------------------------------------------------------------
+
+HOUR0 = datetime(2026, 5, 1, 0, tzinfo=UTC)
+
+
+async def write(hass, statistic_id, rows):
+    """Record (start, sum) rows for an electricity statistic."""
+    async_publish(
+        hass,
+        statistic_id,
+        "Test",
+        "kWh",
+        "energy",
+        [{"start": start, "sum": total} for start, total in rows],
+    )
+    await async_wait_recording_done(hass)
+
+
+@HA_FIXTURES
+class TestRecorder:
+    async def test_publish_writes_sum_only_metadata(self, hass: HomeAssistant):
+        async_publish(hass, DOLLAR_STATISTIC_ID, "Electricity Cost", "NZD", None, [])
+        async_publish(
+            hass,
+            KWH_STATISTIC_ID,
+            "Electricity Usage",
+            "kWh",
+            "energy",
+            [{"start": HOUR0, "sum": 1.0}],
+        )
+        await async_wait_recording_done(hass)
+
+        meta = await hass.async_add_executor_job(
+            partial(
+                get_metadata,
+                hass,
+                statistic_ids={KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID},
+            )
+        )
+        kwh = meta[KWH_STATISTIC_ID][1]
+        assert kwh["source"] == "contact_energy"
+        assert kwh["name"] == "Electricity Usage"
+        assert kwh["has_sum"] is True
+        assert kwh["mean_type"] is StatisticMeanType.NONE
+        assert (kwh["unit_of_measurement"], kwh["unit_class"]) == ("kWh", "energy")
+        cost = meta[DOLLAR_STATISTIC_ID][1]
+        assert (cost["unit_of_measurement"], cost["unit_class"]) == ("NZD", None)
+
+    async def test_baseline_is_the_last_sum_before_the_window(self, hass):
+        await write(
+            hass,
+            KWH_STATISTIC_ID,
+            [
+                (HOUR0, 5.0),
+                (HOUR0 + timedelta(hours=1), 7.0),
+                (HOUR0 + timedelta(hours=2), 9.0),
+            ],
+        )
+        window_start = HOUR0 + timedelta(hours=2)
+
+        baselines = await async_baseline_sums(
+            hass, {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID}, window_start
+        )
+
+        assert baselines == {KWH_STATISTIC_ID: 7.0, DOLLAR_STATISTIC_ID: 0.0}
+
+    async def test_nothing_recorded_means_zero(self, hass):
+        assert await async_baseline_sums(hass, {KWH_STATISTIC_ID}, HOUR0) == {
+            KWH_STATISTIC_ID: 0.0
+        }
+
+    async def test_baseline_lookback_is_bounded(self, hass):
+        """Reading the whole history on every refresh would get slower every
+        year: one 60-day query when it finds the total."""
+        rows = {KWH_STATISTIC_ID: [{"start": 0.0, "sum": 3.0}]}
+        with patch(
+            "custom_components.contact_energy.statistics.statistics_during_period",
+            return_value=rows,
+        ) as during:
+            await async_baseline_sums(hass, {KWH_STATISTIC_ID}, HOUR0)
+
+        during.assert_called_once()
+        _, start, end, ids, period, units, types = during.call_args.args
+        assert (start, end) == (HOUR0 - BASELINE_LOOKBACK, HOUR0)
+        assert timedelta(days=60) == BASELINE_LOOKBACK
+        assert (ids, period, units, types) == (
+            {KWH_STATISTIC_ID},
+            "hour",
+            None,
+            {"sum"},
+        )
+
+    async def test_looks_further_back_only_for_what_is_missing(self, hass):
+        def during(hass, start, end, ids, *args):
+            if end - start == BASELINE_LOOKBACK:
+                return {KWH_STATISTIC_ID: [{"start": 0.0, "sum": 3.0}]}
+            return {}
+
+        with patch(
+            "custom_components.contact_energy.statistics.statistics_during_period",
+            side_effect=during,
+        ) as mock:
+            baselines = await async_baseline_sums(
+                hass, {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID}, HOUR0
+            )
+
+        assert baselines == {KWH_STATISTIC_ID: 3.0, DOLLAR_STATISTIC_ID: 0.0}
+        second = mock.call_args_list[1].args
+        assert (second[1], second[3]) == (HOUR0 - LONG_LOOKBACK, {DOLLAR_STATISTIC_ID})
+        assert timedelta(days=MAX_USAGE_DAYS) < LONG_LOOKBACK
+
+    async def test_baseline_after_a_long_outage(self, hass):
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0 - timedelta(days=200), 42.0)])
+        assert await async_baseline_sums(hass, {KWH_STATISTIC_ID}, HOUR0) == {
+            KWH_STATISTIC_ID: 42.0
+        }
+
+    async def test_last_recorded_before(self, hass):
+        assert await async_last_recorded_before(hass, KWH_STATISTIC_ID, HOUR0) is None
+        for age in (timedelta(days=300), timedelta(days=30), timedelta(hours=1)):
+            await write(hass, KWH_STATISTIC_ID, [(HOUR0 - age, 1.0)])
+            assert (
+                await async_last_recorded_before(hass, KWH_STATISTIC_ID, HOUR0)
+                == HOUR0 - age
+            )
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0, 2.0)])
+        assert await async_last_recorded_before(
+            hass, KWH_STATISTIC_ID, HOUR0
+        ) == HOUR0 - timedelta(hours=1)
+
+    async def test_baseline_ignores_rows_without_a_sum(self, hass):
+        rows = {
+            KWH_STATISTIC_ID: [{"start": 0.0, "sum": 7.0}, {"start": 1.0, "sum": None}]
+        }
+        with patch(
+            "custom_components.contact_energy.statistics.statistics_during_period",
+            return_value=rows,
+        ):
+            assert await async_baseline_sums(hass, {KWH_STATISTIC_ID}, HOUR0) == {
+                KWH_STATISTIC_ID: 7.0
+            }
+
+    async def test_recorded_between(self, hass):
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0 + timedelta(hours=5), 1.0)])
+        day = timedelta(days=1)
+
+        assert await async_recorded_between(hass, KWH_STATISTIC_ID, HOUR0, HOUR0 + day)
+        assert not await async_recorded_between(
+            hass, KWH_STATISTIC_ID, HOUR0 + day, HOUR0 + 2 * day
+        )
+        assert not await async_recorded_between(
+            hass, KWH_STATISTIC_ID, HOUR0 - day, HOUR0
+        )
+        assert not await async_recorded_between(
+            hass, DOLLAR_STATISTIC_ID, HOUR0, HOUR0 + day
+        )
+
+    async def test_publishing_again_overwrites_the_same_hours(self, hass):
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0, 1.0)])
+        await write(hass, KWH_STATISTIC_ID, [(HOUR0, 4.0)])
+
+        rows = await hass.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            HOUR0,
+            None,
+            {KWH_STATISTIC_ID},
+            "hour",
+            None,
+            {"sum"},
+        )
+        assert [r["sum"] for r in rows[KWH_STATISTIC_ID]] == [4.0]

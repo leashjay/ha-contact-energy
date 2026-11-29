@@ -1,6 +1,5 @@
-# What CI needs to lint and test. Home Assistant itself is stubbed in the tests,
-# so it is not listed here (see requirements.txt for the full dev environment).
-pytest==9.1.1
-pytest-asyncio==1.4.0
-requests==2.34.2
+# What CI needs to lint and test. pytest-homeassistant-custom-component pins
+# Home Assistant itself and the test tools that go with it (pytest,
+# pytest-asyncio, requests, requests-mock, freezegun, pytest-socket).
+pytest-homeassistant-custom-component==0.13.375
 ruff==0.17.0

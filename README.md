@@ -16,30 +16,30 @@
 </div>
 
 > [!IMPORTANT]
-> **Unofficial.** This integration is not made, endorsed or supported by Contact Energy. It reads your usage from the same web service that the Contact Energy website uses, signing in with your own account, so Contact Energy could change it at any time and break this. Your email and password are stored in Home Assistant's own configuration storage, like any other integration, and are sent only to Contact Energy's servers. "Contact Energy" is a trademark of Contact Energy Limited; the icon here is our own and is not their logo.
+> **Unofficial.** This integration isn't made, endorsed or supported by Contact Energy. It reads your usage from the web service the Contact Energy website uses, signed in with your own login, so Contact Energy could change that service and break this at any time. See [Your login](#your-login) for how your email and password are handled. "Contact Energy" is a trademark of Contact Energy Limited; the icon here is our own, not their logo.
 
-**Contents:** [Features](#features) · [Install](#installation) · [Set up](#setup) · [Energy Dashboard](#energy-dashboard) · [How it works](#how-it-works) · [Upgrading](#upgrading-from-201-or-earlier) · [Troubleshooting](#troubleshooting) · [Contributing](#contributing)
+**Contents:** [Features](#features) · [Install](#installation) · [Set up](#setup) · [Your login](#your-login) · [Energy Dashboard](#energy-dashboard) · [How it works](#how-it-works) · [Upgrading](#upgrading) · [Troubleshooting](#troubleshooting) · [Support](#support) · [Credits](#credits)
 
 ---
 
 ## Features
 
-- ⚡ **Hourly electricity** usage (kWh) and cost (NZD), including off-peak and free-power periods
+- ⚡ **Hourly electricity** usage (kWh) and cost (NZD), including off-peak and free-power hours
 - 🔥 **Monthly gas** usage, with an optional price per kWh for cost (dual-fuel accounts)
 - 📈 Feeds the **Energy Dashboard** directly, with no template sensors or YAML
-- ⏪ **Backfills history** in the background, up to a year
-- 🔁 Keeps recent days up to date and signs in again by itself if the login expires
+- ⏪ **Loads up to a year of history** in the background
+- 🔁 Keeps recent days up to date, signs in again when Contact's sign-in expires, and asks you to sign in again if your password changes
 
 ## Requirements
 
 - Home Assistant **2026.5** or later
-- A Contact Energy account (electricity; gas for dual-fuel accounts)
+- A Contact Energy account (electricity, and gas for dual-fuel accounts)
 
 ## Installation
 
 ### Via the Marketplace (recommended)
 
-The Marketplace is built into Home Assistant **2026.11** and later, and replaces HACS. If you already installed this through HACS, Home Assistant moved it across when you updated: there is nothing to do.
+The Marketplace is built into Home Assistant **2026.11** and later, and replaces HACS. If you installed this through HACS, Home Assistant moved it across when you updated: there's nothing to do.
 
 1. Go to **Settings → Marketplace** and accept the notice the first time.
 2. Open the **⋮ menu → Add from link** and enter `https://github.com/leashjay/ha-contact-energy` (this needs a GitHub connection, which uses GitHub's device sign-in).
@@ -56,24 +56,29 @@ Updates appear under **Settings → Updates**, and a repair offers to restart Ho
 
 ### Manually
 
-Copy the `custom_components/contact_energy/` folder into your Home Assistant config directory and restart:
-
-```text
-/config/custom_components/contact_energy/
-```
+Download `contact_energy.zip` from the [latest release](https://github.com/leashjay/ha-contact-energy/releases/latest), unzip it into `/config/custom_components/contact_energy/`, and restart Home Assistant.
 
 ## Setup
 
-Click **Add integration** above, or go to **Settings → Devices & Services → Add Integration** and search for **Contact Energy**.
+Click **Add integration** above, or go to **Settings → Devices & services → Add integration** and search for **Contact Energy**.
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| Email / Password | | Your Contact Energy login |
-| Days of usage history to backfill | 90 | 1 to 365. Loaded in the background after setup, so it may take a while |
-| Enable gas usage tracking | off | For dual-fuel accounts |
-| Gas price per kWh | 0 | Optional. Contact's API reports no gas cost, so this is the only way to get one. `0` skips gas cost |
+| Email address / Password | | The login you use for Contact Energy's website or app |
+| Days of usage history | 90 | 1 to 365. The last 7 days load during setup; the rest loads in the background, with a progress notification. Days missed while Home Assistant was off also load in the background |
+| Track gas usage | off | For dual-fuel accounts |
+| Gas price per kWh | 0 | Contact reports no gas cost, so this is the only way to get one. `0` skips gas cost |
 
-No `configuration.yaml` changes are needed. Everything can be changed later under **Settings → Devices & Services → Contact Energy → Configure**; raising the days of history backfills the extra in the background.
+Only one Contact Energy login can be set up. Everything except the login can be changed later under **Settings → Devices & services → Contact Energy → Configure**. Raising the days of history loads the extra days in the background.
+
+## Your login
+
+- **Where it's stored:** your email address and password are saved in Home Assistant's configuration storage (`/config/.storage`), in plain text, like every other integration's login. Anyone who can read your Home Assistant files or an unencrypted backup can read them, so keep backups encrypted (Home Assistant's default).
+- **Where it's sent:** only to Contact Energy's API (`api.contact-digital-prod.net`), over HTTPS, to sign in.
+- **What's never kept:** the integration doesn't log your email address, password, sign-in token or Contact's responses, and it doesn't fetch or store your address or other account details. From your account it keeps only the account and contract numbers it needs to ask for usage.
+- **If you change your Contact password:** the next update is refused, the integration stops using the old password (so it can't lock your Contact account), and Home Assistant shows a notice asking you to sign in again. Enter your new password there; your history is kept.
+
+More detail, and how to report a security problem, is in [SECURITY.md](SECURITY.md).
 
 ## Energy Dashboard
 
@@ -90,108 +95,127 @@ Go to **Settings → Dashboards → Energy → Configure** and add:
 > **Data lags by about 2 days.** Today's and yesterday's usage won't appear yet. This comes from Contact Energy and is normal.
 
 > [!WARNING]
-> **Don't add "Special Rates" to the Energy Dashboard.** It's an informational subset showing how much of your usage was at a special, off-peak or free rate. It's already *included in* Electricity Usage and Cost, so adding it would double-count.
+> **Don't add "Special Rates" to the Energy Dashboard.** It shows how much of your usage was at a special, off-peak or free rate, and it's already *included in* Electricity Usage and Cost, so adding it would double-count.
 
 <details>
 <summary><b>Off-peak and free power: how they're counted</b></summary>
 
-If your plan has a genuinely free period, those hours add to **Electricity Usage** (kWh) but not to **Electricity Cost** (no charge). If your plan just has a cheaper off-peak *rate*, that cost is included in Electricity Cost like any other usage.
+Hours in a genuinely free period add to **Electricity Usage** (kWh) but not to **Electricity Cost**. Hours at a cheaper off-peak *rate* are charged at that rate and included in Electricity Cost like any other usage. The cost is what Contact reports for each hour, not an estimate.
 
 </details>
 
 <details>
 <summary><b>Gas cost is an estimate</b></summary>
 
-Contact Energy never returns a gas dollar cost, so the integration works it out locally from the price you set in **Configure** (kWh × price). Changing the price recalculates your *whole* gas cost history at the new price. It isn't a record of what you actually paid if your price has changed over time.
+Contact Energy doesn't report a gas cost, so the integration works it out from the price you set in **Configure** (kWh × price). Changing the price recalculates the last 24 months of gas cost at the new price, so it isn't a record of what you paid if your price has changed.
 
 </details>
 
 ## How it works
 
-- Every **6 hours** the integration signs in to Contact Energy and re-reads the **last 7 days**, since the newest days are still being finalised.
-- Contact's sign-in expires after a few hours and an expired one gets `HTTP 502` rather than a "not authorised" error, so the integration signs in again whenever its sign-in is over 30 minutes old, and once more (with a retry) after any 5xx error.
-- The numbers go into Home Assistant's **long-term statistics**, not into a sensor. That's why the **Contact Energy Usage** and **Gas Usage** entities are hidden and always read `0`: they only exist to trigger the update. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**.
-- Each refresh carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative.
+- **Every 6 hours** the integration re-reads the **last 7 days**, because Contact's newest days are still being finalised. Gas, which Contact reports by month, is re-read for the last 24 months at the same time.
+- **History** older than 7 days is loaded in the background after setup, and only if it isn't recorded yet, so restarting Home Assistant doesn't reload a year of usage. (If your account is newer than the days of history you chose, there's nothing to find for the oldest days, so it reloads on each start.)
+- **Missed days:** if a day can't be fetched, the update stops there and tries that day and the ones after it again at the next update. Nothing is skipped, so a day Contact can't supply holds up the days after it until it can (the log names the day). Days missed while Contact couldn't be reached, or while Home Assistant was off, are fetched in the background (up to 31 days per update), as far back as your days of history, so your totals don't get gaps. If Contact is unreachable, an update gives up after three failed requests.
+- **Days are New Zealand days,** whatever time zone Home Assistant uses, because that's how Contact reports them.
+- **Signing in:** Contact's sign-in expires after a few hours, so the integration signs in again once its sign-in is 30 minutes old, and once more if Contact returns a server error. If Contact can't be reached when Home Assistant starts, Home Assistant retries setup later.
+- **Where the numbers go:** into Home Assistant's **long-term statistics**, not into sensors. The **Contact Energy Usage** and **Contact Energy Gas Usage** entities are hidden and always read `0`: they only exist so the integration has entities. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**.
+- Each update carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative.
 
-## Upgrading from 2.0.1 or earlier
+## Upgrading
 
 <details>
-<summary><b>What changed, and what to do</b></summary>
+<summary><b>To 2.2.0</b></summary>
 
-Older versions treated any hour with an off-peak or free rate as separate and **left it out of "Contact Energy"** (now **Electricity Usage**) and its cost, so totals were too low. Now every kWh counts. The statistic IDs are unchanged, so your Energy Dashboard keeps working, but only the days that get re-read are restated.
+Nothing to do. On the first start:
 
-**To fix older history too:** open **Configure** and raise **Days of usage history to backfill** (up to 365). It's refetched in the background. Then compare a day with the Contact Energy website to check it matches.
+- The integration's entities move to new internal IDs that don't contain your email address. Their names, entity IDs and history stay the same.
+- If the integration's title in **Devices & services** was your email address, it becomes "Contact Energy".
+- History you already have isn't reloaded.
 
-Older versions also exposed a "Contact Energy Usage" sensor with a `total` state class, which produced meaningless zero statistics. After upgrading you may see a "no longer provided" fix under **Developer tools → Statistics**; it's safe to delete those entries.
+If you somehow have more than one Contact Energy entry, the log warns about it: they all write the same statistics, so delete all but one.
+
+</details>
+
+<details>
+<summary><b>From 2.0.1 or earlier</b></summary>
+
+Older versions left any hour with an off-peak or free rate out of "Contact Energy" (now **Electricity Usage**) and its cost, so totals were too low. Now every kWh counts. The statistic IDs are unchanged, so your Energy Dashboard keeps working, but only days that get re-read are corrected.
+
+**To fix older history too:** open **Configure** and raise **Days of usage history** (up to 365). Then compare a day with the Contact Energy website to check it matches.
+
+Older versions also had a "Contact Energy Usage" sensor with a `total` state class, which produced meaningless zero statistics. You may see a "no longer provided" fix under **Developer tools → Statistics**; it's safe to delete those entries.
 
 </details>
 
 ## Troubleshooting
 
-| Symptom | Cause / fix |
+| Symptom | Cause and fix |
 | --- | --- |
-| The **Contact Energy Usage** entity shows `0` or is hidden | Expected. The data is in statistics, not in the entity. See [How it works](#how-it-works) |
+| The **Contact Energy Usage** entity shows `0` or is hidden | Expected: the data is in statistics, not in the entity. See [How it works](#how-it-works) |
 | No data for today or yesterday | Contact Energy publishes about 2 days late |
-| "Invalid email address or password" | Check you can sign in at myaccount.contact.co.nz |
-| "Unable to connect to the Contact Energy API" | Contact's API couldn't be reached or gave an unusable answer. Check the connection and try again later |
-| "No Contact Energy account with a contract was found" | The sign-in worked, but the login has no account with a contract (for example a closed account) |
-| "Only one Contact Energy login is supported" | Contact Energy is already set up. Remove the existing entry first to switch logins |
-| Log shows "Failed to fetch usage …: HTTP 502" every refresh and no new data | Versions up to 2.1.2 never signed in again after Contact expired the sign-in (about 6 hours after starting). Update, or reload the integration as a stopgap |
-| Gas shows no data | Gas tracking is off by default; turn it on in **Configure**. Gas is detected as the account's contract that is not electricity (see below) |
-| Older days look too low after upgrading | Raise **Days of usage history** in **Configure** to backfill them (see [Upgrading](#upgrading-from-201-or-earlier)) |
+| "Invalid email address or password." | Check you can sign in at myaccount.contact.co.nz with the same details |
+| "Contact Energy couldn't be reached or is having problems. Try again later." | Contact's API is down or answered unexpectedly. Try again later; if it keeps happening, open an issue |
+| "Signed in, but no Contact Energy account with a contract was found on this login." | The login has no account with a contract, for example a closed account |
+| "Contact Energy is already set up. Only one Contact Energy login is supported." | Remove the existing entry first to switch logins |
+| A notice asks you to sign in to Contact Energy again | Contact refused the saved password, usually because it changed. Enter the current password; history is kept |
+| Log shows "Failed to fetch … usage … HTTP 502" on every update and no new data (2.1.2 or earlier) | Those versions never signed in again after Contact's sign-in expired. Update |
+| Gas shows no data | Turn on **Track gas usage** in **Configure**. See the gas limitation below if it's still empty |
+| Older days look too low after upgrading from 2.0.1 or earlier | Raise **Days of usage history** in **Configure** (see [Upgrading](#upgrading)) |
 
 ### Known limitations
 
-- **Gas contract detection is a heuristic.** The API gives no field for a contract's fuel type, and on some dual-fuel accounts gas is listed first. The integration takes the contract that returns hourly usage data as electricity and the other as gas. If no contract, or more than one, returns data, it keeps the listed order. If yours is something else (for example a second meter), gas tracking may create a sensor with no data, or fail quietly. Please open an issue if you hit this.
-- **One account only:** one Contact Energy login per Home Assistant, and the first account on that login.
-- **Gas is monthly.** The Energy Dashboard shows each month's gas as one spike at the start of the month, not spread over the days.
+- **Gas detection is a best guess.** Contact's API doesn't say which contract is gas. The integration treats the contract that returns hourly usage as electricity and the other as gas; if it can't tell, it uses the order Contact lists them in. If your second contract is something else (for example a second meter), gas tracking may stay empty. Please open an issue if you hit this.
+- **One login, one account:** one Contact Energy login per Home Assistant, and the first account on that login.
+- **Gas is monthly.** The Energy Dashboard shows each month's gas as one bar at the start of the month.
 
 ## Roadmap
 
+- [ ] Rates, current price and next bill details from your Contact bill
+- [ ] Fewer requests to Contact when loading history
 - [ ] Solar / feed-in (exported energy) tracking
-- [ ] Pricing / tariff sensors
 - [ ] Multi-account support
-- [ ] Listing in the Marketplace catalog (so it no longer needs *Add from link*)
+
+## Support
+
+This integration is maintained in spare time. Issues and pull requests are read in periodic batches rather than day to day, so a reply can take a few weeks; security reports are looked at first. Please use the [issue templates](https://github.com/leashjay/ha-contact-energy/issues/new/choose) and check [Troubleshooting](#troubleshooting) first.
 
 ## Contributing
 
-Issues and pull requests are welcome at [github.com/leashjay/ha-contact-energy](https://github.com/leashjay/ha-contact-energy/issues). See [CONTRIBUTING.md](CONTRIBUTING.md).
+Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <details>
 <summary><b>Development</b></summary>
 
-The code targets Python 3.14, as Home Assistant does. Opening this repo in VS Code with the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) sets up a full local HA instance automatically (dependencies are installed via `scripts/setup` on container creation). Then:
+The code targets Python 3.14, as Home Assistant does. Opening this repo in VS Code with the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) sets up a local Home Assistant (dependencies come from `scripts/setup`). Then:
 
 ```bash
-cp .env.example .env     # add your Contact Energy credentials
-bash scripts/develop     # start Home Assistant at http://localhost:8123
-bash scripts/lint        # run Ruff (lint fixes and formatting)
-python -m pytest tests/  # run unit tests
+bash scripts/develop     # start Home Assistant at http://localhost:8123, then add the integration in its UI
+bash scripts/lint        # Ruff: lint fixes and formatting
+python -m pytest tests/  # tests, run against a real Home Assistant
 ```
 
-Without the dev container (plain local Python), create a virtual environment and install dependencies first:
+Without the dev container, create a virtual environment first:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 bash scripts/setup       # pip install -r requirements.txt
-cp .env.example .env     # add your Contact Energy credentials
-bash scripts/develop     # start Home Assistant at http://localhost:8123
 ```
 
-The tests stub out Home Assistant, so they can't prove an HA call is real: check any Home Assistant API you add against HA's own source.
+The tests use [`pytest-homeassistant-custom-component`](https://github.com/MatthewFlamm/pytest-homeassistant-custom-component), so they run against a real Home Assistant, and they can't reach Contact Energy.
 
-#### Capturing real API responses
+#### Scripts that call Contact's API directly
 
-`scripts/capture_usage_fixtures.py` logs in with the account in `.env` and saves each day's raw usage response as JSON, to help write tests against real data or spot API changes:
-
-```bash
-python3 scripts/capture_usage_fixtures.py --days 30 --skip-existing
-```
-
-It only talks to Contact Energy's API and writes to `raw_data/usage/`, which is gitignored because it contains **your real usage data**. Never commit or share it; redact anything you copy into `tests/` as a fixture.
+`scripts/probe_api.py` (checks which fields Contact returns) and `scripts/capture_usage_fixtures.py` (saves real usage responses to `raw_data/usage/` for writing tests) read your login from `.env` (copy `.env.example`). They print status codes, field names and sample usage values, never your login, account numbers or address. `raw_data/` and `.env` are gitignored because they hold your login and real usage data: never commit or share them, and redact anything you copy into `tests/`.
 
 </details>
 
 ## Credits
 
-A fork of [codyc1515/ha-contact-energy](https://github.com/codyc1515/ha-contact-energy). Gas tracking and the history backfill were contributed by [@njs50](https://github.com/njs50). Licensed under the [MIT License](LICENSE).
+| | |
+| --- | --- |
+| [@codyc1515](https://github.com/codyc1515) | Wrote the original [ha-contact-energy](https://github.com/codyc1515/ha-contact-energy), which this is a fork of |
+| [@aquaosrs](https://github.com/aquaosrs) | Early fixes that got the original sensor working |
+| [@njs50](https://github.com/njs50) | Gas tracking and the history backfill |
+| [@ChipwizBen](https://github.com/ChipwizBen) | Electricity contract detection, and signing in again when Contact's sign-in expires |
+
+Maintained by [@leashjay](https://github.com/leashjay). Thanks also to everyone who has reported issues. Licensed under the [MIT License](LICENSE).
