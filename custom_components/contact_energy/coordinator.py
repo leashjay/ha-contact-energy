@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta
 import logging
+import math
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -25,7 +26,7 @@ from .api import (
 )
 from .const import (
     CONF_ENABLE_GAS,
-    CONF_GAS_PRICE_PER_KWH,
+    CONF_GAS_PRICES,
     CONF_USAGE_DAYS,
     DEFAULT_USAGE_DAYS,
     DOLLAR_STATISTIC_ID,
@@ -112,13 +113,37 @@ def usage_days_of(entry: ConfigEntry) -> int:
     return max(1, min(MAX_USAGE_DAYS, days))
 
 
-def gas_price_of(entry: ConfigEntry) -> float:
-    """Return the configured gas price per kWh; 0 means don't track gas cost."""
-    try:
-        price = float(_option(entry, CONF_GAS_PRICE_PER_KWH, 0.0))
-    except TypeError, ValueError:
-        return 0.0
-    return max(0.0, price)
+type GasPrices = list[tuple[date, float]]
+
+
+def gas_prices_of(entry: ConfigEntry) -> GasPrices:
+    """Return the gas price schedule as (from, price per kWh), oldest first.
+
+    Unreadable or negative entries are left out. An empty schedule means
+    gas cost isn't tracked.
+    """
+    raw = entry.options.get(CONF_GAS_PRICES)
+    schedule: GasPrices = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            start = date.fromisoformat(item["from"])
+            price = float(item["price"])
+        except KeyError, TypeError, ValueError:
+            continue
+        if math.isfinite(price) and price >= 0:
+            schedule.append((start, price))
+    schedule.sort()
+    return schedule
+
+
+def gas_price_on(schedule: GasPrices, day: date) -> float | None:
+    """Return the price in effect on a day: the latest entry from that day or before."""
+    price = None
+    for start, entry_price in schedule:
+        if start > day:
+            break
+        price = entry_price
+    return price
 
 
 class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
@@ -149,7 +174,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         self.client = client
         self.usage_days = usage_days_of(entry)
         self.enable_gas = bool(_option(entry, CONF_ENABLE_GAS, False))
-        self.gas_price_per_kwh = gas_price_of(entry)
+        self.gas_prices = gas_prices_of(entry)
         self._write_lock = asyncio.Lock()
         # Gap filling stays off for the refresh made during setup, so setup
         # never waits on a long fetch; async_load_history turns it on.
@@ -444,7 +469,13 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             )
 
     async def _async_refresh_gas(self) -> None:
-        """Rewrite the last 24 months of gas usage, and its cost if a price is set."""
+        """Rewrite the last 24 months of gas usage, and its cost if prices are set.
+
+        Each month is costed at the price in effect on its first day, so rewriting older months keeps the price that applied
+        then. A month before the first price costs nothing: it is still
+        written, so a removed price doesn't leave its old running totals
+        behind.
+        """
         session = self.client.session
         if session is None or session.gas_contract is None:
             _LOGGER.debug("No gas contract found on this account; skipping gas")
@@ -471,8 +502,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 ((p.start, p.kwh) for p in points), baselines[GAS_KWH_STATISTIC_ID]
             ),
         )
-        if self.gas_price_per_kwh > 0:
-            price = self.gas_price_per_kwh
+        if self.gas_prices:
             async_publish(
                 self.hass,
                 GAS_DOLLAR_STATISTIC_ID,
@@ -480,7 +510,16 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 currency_of(points),
                 None,
                 cumulative(
-                    ((p.start, p.kwh * price) for p in points),
+                    ((p.start, p.kwh * self._gas_price_at(p.start)) for p in points),
                     baselines[GAS_DOLLAR_STATISTIC_ID],
                 ),
             )
+
+    def _gas_price_at(self, start: datetime) -> float:
+        """Return the gas price for a point starting at `start`; 0 before any price.
+
+        The day is the one Contact dated the point with, in the offset it
+        gave: a month dated 1 July is July's, even if the offset doesn't match
+        New Zealand's time of year.
+        """
+        return gas_price_on(self.gas_prices, start.date()) or 0.0

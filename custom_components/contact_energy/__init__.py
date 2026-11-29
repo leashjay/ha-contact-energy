@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
@@ -10,7 +12,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
 from .api import ContactEnergyClient
-from .const import DOMAIN, TITLE
+from .const import (
+    CONF_GAS_PRICE_PER_KWH,
+    CONF_GAS_PRICES,
+    DOMAIN,
+    GAS_PRICE_FROM_START,
+    TITLE,
+)
 from .coordinator import ContactEnergyConfigEntry, ContactEnergyCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +62,11 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     address. The unique IDs move to the entry ID, keeping each entity's
     entity ID, name and history; a title that is just the email becomes
     "Contact Energy".
+
+    1.2 → 1.3: the single gas price (in the options, or the setup data if
+    the options were never saved) becomes a price schedule starting
+    2000-01-01, so every month keeps the price it had; 0 becomes an empty
+    schedule.
     """
     if entry.version > 1:
         return False
@@ -77,7 +90,30 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         else:
             hass.config_entries.async_update_entry(entry, minor_version=2)
         _LOGGER.debug("Migrated config entry to version 1.2")
+    if entry.version == 1 and entry.minor_version < 3:
+        data = dict(entry.data)
+        options = dict(entry.options)
+        from_data = data.pop(CONF_GAS_PRICE_PER_KWH, None)
+        from_options = options.pop(CONF_GAS_PRICE_PER_KWH, None)
+        price = _price(from_options if from_options is not None else from_data)
+        options.setdefault(
+            CONF_GAS_PRICES,
+            [{"from": GAS_PRICE_FROM_START, "price": price}] if price > 0 else [],
+        )
+        hass.config_entries.async_update_entry(
+            entry, data=data, options=options, minor_version=3
+        )
+        _LOGGER.debug("Migrated config entry to version 1.3")
     return True
+
+
+def _price(value: Any) -> float:
+    """Return a stored gas price as a float; 0 if it isn't a usable price."""
+    try:
+        price = float(value)
+    except TypeError, ValueError:
+        return 0.0
+    return price if math.isfinite(price) and price > 0 else 0.0
 
 
 @callback

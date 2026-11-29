@@ -1,7 +1,7 @@
 """Tests for setting up, unloading and migrating the integration."""
 
 from collections.abc import Generator
-from datetime import timedelta
+from datetime import date, timedelta
 import logging
 from unittest.mock import patch
 
@@ -51,7 +51,7 @@ def use_fake_client(client: FakeClient) -> Generator[list[tuple[str, str]]]:
 def make_entry(
     hass: HomeAssistant,
     *,
-    minor_version: int = 2,
+    minor_version: int = 3,
     title: str = "Contact Energy",
     options: dict | None = None,
     **kwargs,
@@ -328,13 +328,13 @@ class TestMigration:
         entry = make_entry(hass, minor_version=1, title=EMAIL)
         await setup(hass, entry)
         assert entry.title == "Contact Energy"
-        assert (entry.version, entry.minor_version) == (1, 2)
+        assert (entry.version, entry.minor_version) == (1, 3)
 
     async def test_title_the_user_chose_is_kept(self, hass):
         entry = make_entry(hass, minor_version=1, title="Bach")
         await setup(hass, entry)
         assert entry.title == "Bach"
-        assert entry.minor_version == 2
+        assert entry.minor_version == 3
 
     async def test_other_entities_are_left_alone(self, hass):
         entry = make_entry(hass, minor_version=1, title=EMAIL)
@@ -348,7 +348,7 @@ class TestMigration:
         assert registry.async_get(other.entity_id).unique_id == "something_else"
 
     async def test_current_entries_are_not_migrated(self, hass):
-        entry = make_entry(hass, title=EMAIL)
+        entry = make_entry(hass, minor_version=2, title=EMAIL)
         with patch(
             "custom_components.contact_energy.er.async_migrate_entries"
         ) as migrate:
@@ -368,3 +368,71 @@ class TestMigration:
     async def test_migrate_entry_refuses_newer_versions_directly(self, hass):
         entry = MockConfigEntry(domain=DOMAIN, version=2, data={"email": EMAIL})
         assert await async_migrate_entry(hass, entry) is False
+
+
+def entry_with(hass, *, minor_version=2, data=None, options=None) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Contact Energy",
+        unique_id=EMAIL.lower(),
+        version=1,
+        minor_version=minor_version,
+        data={"email": EMAIL, "password": "pw", "usage_days": 5, **(data or {})},
+        options=options or {},
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+class TestGasPriceMigration:
+    async def test_the_price_in_the_options_becomes_a_schedule(self, hass):
+        entry = entry_with(
+            hass,
+            data={"gas_price_per_kwh": 0.05},
+            options={"usage_days": 30, "gas_price_per_kwh": 0.15},
+        )
+        assert await setup(hass, entry)
+
+        assert (entry.version, entry.minor_version) == (1, 3)
+        assert entry.options == {
+            "usage_days": 30,
+            "gas_prices": [{"from": "2000-01-01", "price": 0.15}],
+        }
+        assert "gas_price_per_kwh" not in entry.data
+        assert entry.runtime_data.gas_prices == [(date(2000, 1, 1), 0.15)]
+
+    async def test_the_setup_price_is_used_if_options_were_never_saved(self, hass):
+        entry = entry_with(hass, data={"gas_price_per_kwh": "0.2"})
+        await setup(hass, entry)
+        assert entry.options == {"gas_prices": [{"from": "2000-01-01", "price": 0.2}]}
+        assert entry.data == {"email": EMAIL, "password": "pw", "usage_days": 5}
+
+    @pytest.mark.parametrize("price", [0, 0.0, -1, "x", None, float("nan")])
+    async def test_no_usable_price_is_an_empty_schedule(self, hass, price):
+        entry = entry_with(hass, options={"gas_price_per_kwh": price})
+        await setup(hass, entry)
+        assert entry.options == {"gas_prices": []}
+
+    async def test_no_price_at_all_is_an_empty_schedule(self, hass):
+        entry = entry_with(hass)
+        await setup(hass, entry)
+        assert entry.options == {"gas_prices": []}
+
+    async def test_an_existing_schedule_is_kept(self, hass):
+        schedule = [{"from": "2026-01-01", "price": 0.3}]
+        entry = entry_with(
+            hass, options={"gas_price_per_kwh": 0.1, "gas_prices": schedule}
+        )
+        await setup(hass, entry)
+        assert entry.options == {"gas_prices": schedule}
+
+    async def test_from_version_1_1_runs_both_steps(self, hass):
+        entry = entry_with(hass, minor_version=1, options={"gas_price_per_kwh": 0.12})
+        await setup(hass, entry)
+        assert entry.minor_version == 3
+        assert entry.options == {"gas_prices": [{"from": "2000-01-01", "price": 0.12}]}
+
+    async def test_current_entries_are_left_alone(self, hass):
+        entry = entry_with(hass, minor_version=3, options={"gas_price_per_kwh": 0.12})
+        await setup(hass, entry)
+        assert entry.options == {"gas_price_per_kwh": 0.12}

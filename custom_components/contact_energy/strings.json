@@ -3,7 +3,7 @@
         "step": {
             "user": {
                 "title": "Contact Energy",
-                "description": "Sign in with the email address and password you use for Contact Energy's website or app. The last 7 days load during setup; older history loads in the background.",
+                "description": "Sign in with the email address and password you use for Contact Energy's website or app. The last 7 days load during setup; older history loads in the background. A gas price entered here applies to all gas usage; add price changes later in the integration's options.",
                 "data": {
                     "email": "Email address",
                     "password": "Password",
@@ -36,11 +36,34 @@
         "step": {
             "init": {
                 "title": "Contact Energy options",
-                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days. Gas cost is recalculated for the last 24 months when the price changes.",
+                "description": "Gas prices (Contact Energy doesn't report gas cost, so it is worked out from these):\n{schedule}",
+                "menu_options": {
+                    "settings": "Settings",
+                    "add_gas_price": "Add a gas price change",
+                    "remove_gas_price": "Remove a gas price change"
+                }
+            },
+            "settings": {
+                "title": "Settings",
+                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days.",
                 "data": {
                     "usage_days": "Days of usage history",
-                    "enable_gas": "Track gas usage",
-                    "gas_price_per_kwh": "Gas price per kWh ($), or 0 to skip gas cost"
+                    "enable_gas": "Track gas usage"
+                }
+            },
+            "add_gas_price": {
+                "title": "Add a gas price change",
+                "description": "The price applies to gas used from this date until the next change. A change on the same date as an existing one replaces it. Gas usage arrives monthly, so each month is costed at the price in effect on its first day; the last 24 months are recalculated after you save.\n\nCurrent prices:\n{schedule}",
+                "data": {
+                    "price": "Gas price per kWh ($)",
+                    "from": "Applies from"
+                }
+            },
+            "remove_gas_price": {
+                "title": "Remove a gas price change",
+                "description": "Months that used this price are recalculated at the price before it, or with no cost if there is none.",
+                "data": {
+                    "from": "Price change"
                 }
             }
         }

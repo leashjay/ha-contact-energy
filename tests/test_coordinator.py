@@ -42,7 +42,8 @@ from custom_components.contact_energy.coordinator import (
     PROGRESS_NOTIFICATION_ID,
     ContactEnergyCoordinator,
     contact_midnight,
-    gas_price_of,
+    gas_price_on,
+    gas_prices_of,
     usage_days_of,
 )
 from custom_components.contact_energy.statistics import async_publish
@@ -86,8 +87,16 @@ def make_entry(hass, data=None, options=None) -> MockConfigEntry:
     return entry
 
 
-def make_coordinator(hass, client, **data) -> ContactEnergyCoordinator:
-    return ContactEnergyCoordinator(hass, make_entry(hass, data), client)
+def make_coordinator(
+    hass, client, *, gas_prices=None, **data
+) -> ContactEnergyCoordinator:
+    options = {} if gas_prices is None else {"gas_prices": gas_prices}
+    return ContactEnergyCoordinator(hass, make_entry(hass, data, options), client)
+
+
+def flat(price):
+    """A gas price schedule with one price for all gas usage."""
+    return [{"from": "2000-01-01", "price": price}]
 
 
 def filling(hass, client, **data) -> ContactEnergyCoordinator:
@@ -163,11 +172,11 @@ class TestSettings:
             hass,
             make_entry(
                 hass,
-                data={"usage_days": 10, "enable_gas": False, "gas_price_per_kwh": 0.0},
+                data={"usage_days": 10, "enable_gas": False},
                 options={
                     "usage_days": 365,
                     "enable_gas": True,
-                    "gas_price_per_kwh": 0.15,
+                    "gas_prices": flat(0.15),
                 },
             ),
             FakeClient(),
@@ -175,16 +184,42 @@ class TestSettings:
         assert (
             coordinator.usage_days,
             coordinator.enable_gas,
-            coordinator.gas_price_per_kwh,
-        ) == (365, True, 0.15)
+            coordinator.gas_prices,
+        ) == (365, True, [(date(2000, 1, 1), 0.15)])
 
-    @pytest.mark.parametrize(
-        ("configured", "expected"), [(0.2, 0.2), ("0.3", 0.3), ("x", 0.0), (-1, 0.0)]
-    )
-    async def test_gas_price(self, hass, configured, expected):
-        assert gas_price_of(
-            make_entry(hass, options={"gas_price_per_kwh": configured})
-        ) == pytest.approx(expected)
+    async def test_gas_prices_are_read_sorted_and_bad_entries_dropped(self, hass):
+        entry = make_entry(
+            hass,
+            options={
+                "gas_prices": [
+                    {"from": "2026-07-01", "price": "0.2"},
+                    {"from": "2025-01-01", "price": 0.1},
+                    {"from": "not a date", "price": 0.3},
+                    {"from": "2026-01-01", "price": "x"},
+                    {"from": "2026-02-01", "price": -1},
+                    {"from": "2026-03-01", "price": float("nan")},
+                    {"price": 0.4},
+                    "junk",
+                ]
+            },
+        )
+        assert gas_prices_of(entry) == [
+            (date(2025, 1, 1), 0.1),
+            (date(2026, 7, 1), pytest.approx(0.2)),
+        ]
+
+    @pytest.mark.parametrize("options", [{}, {"gas_prices": None}, {"gas_prices": {}}])
+    async def test_no_gas_prices(self, hass, options):
+        assert gas_prices_of(make_entry(hass, options=options)) == []
+
+    async def test_price_on_a_day_is_the_latest_change_on_or_before_it(self):
+        schedule = [(date(2026, 1, 1), 0.1), (date(2026, 7, 1), 0.2)]
+        assert gas_price_on(schedule, date(2025, 12, 31)) is None
+        assert gas_price_on(schedule, date(2026, 1, 1)) == 0.1
+        assert gas_price_on(schedule, date(2026, 6, 30)) == 0.1
+        assert gas_price_on(schedule, date(2026, 7, 1)) == 0.2
+        assert gas_price_on(schedule, date(2030, 1, 1)) == 0.2
+        assert gas_price_on([], date(2026, 1, 1)) is None
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +460,7 @@ class TestRefreshGas:
             coordinator_module, "async_publish", wraps=async_publish
         ) as publish:
             await make_coordinator(
-                hass, client, usage_days=1, enable_gas=True, gas_price_per_kwh=0.10
+                hass, client, usage_days=1, enable_gas=True, gas_prices=flat(0.10)
             )._async_update_data()
 
         cost = [
@@ -453,7 +488,7 @@ class TestRefreshGas:
         client.gas = [gas_point("100", "2026-07")]
 
         await make_coordinator(
-            hass, client, usage_days=1, enable_gas=True, gas_price_per_kwh=0.1
+            hass, client, usage_days=1, enable_gas=True, gas_prices=flat(0.1)
         )._async_update_data()
 
         assert (await recorded(hass, GAS_KWH_STATISTIC_ID))[-1][1] == pytest.approx(600)
@@ -472,7 +507,7 @@ class TestRefreshGas:
             gas_point("50.0", "2026-07"),
         ]
         coordinator = make_coordinator(
-            hass, client, usage_days=1, enable_gas=True, gas_price_per_kwh=0.1
+            hass, client, usage_days=1, enable_gas=True, gas_prices=flat(0.1)
         )
 
         for _ in range(3):
@@ -485,11 +520,132 @@ class TestRefreshGas:
                 pytest.approx([10.0, 15.0])
             )
 
+    async def test_each_month_is_costed_at_the_price_in_effect_then(self, hass):
+        client = FakeClient(gas=True)
+        client.gas = [
+            gas_point("100", "2026-06"),
+            gas_point("100", "2026-07"),
+            gas_point("100", "2026-08"),
+        ]
+        schedule = [
+            {"from": "2026-07-01", "price": 0.2},
+            {"from": "2026-01-01", "price": 0.1},
+        ]
+        await make_coordinator(
+            hass, client, usage_days=1, enable_gas=True, gas_prices=schedule
+        )._async_update_data()
+
+        assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+            pytest.approx([10.0, 30.0, 50.0])
+        )
+
+    async def test_a_change_mid_month_applies_from_the_next_month(self, hass):
+        """Gas arrives as whole months dated the 1st: a month is costed at
+        the price on its first day."""
+        client = FakeClient(gas=True)
+        client.gas = [gas_point("100", "2026-07"), gas_point("100", "2026-08")]
+        schedule = [
+            {"from": "2026-01-01", "price": 0.1},
+            {"from": "2026-07-15", "price": 0.2},
+        ]
+        await make_coordinator(
+            hass, client, usage_days=1, enable_gas=True, gas_prices=schedule
+        )._async_update_data()
+
+        assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+            pytest.approx([10.0, 30.0])
+        )
+
+    @pytest.mark.parametrize("time_zone", ["UTC", "America/New_York"])
+    async def test_months_are_the_dates_contact_gives(self, hass, time_zone):
+        """1 July NZ time is still 30 June in UTC and New York; and gas_point
+        dates July with +13:00, which is 30 June 23:00 in NZ winter time."""
+        await hass.config.async_set_time_zone(time_zone)
+        client = FakeClient(gas=True)
+        client.gas = [gas_point("100", "2026-07")]
+        await make_coordinator(
+            hass,
+            client,
+            usage_days=1,
+            enable_gas=True,
+            gas_prices=[{"from": "2026-07-01", "price": 0.2}],
+        )._async_update_data()
+
+        assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+            pytest.approx([20.0])
+        )
+
+    async def test_months_before_the_first_price_cost_nothing(self, hass):
+        client = FakeClient(gas=True)
+        client.gas = [gas_point("100", "2026-06"), gas_point("100", "2026-07")]
+        await make_coordinator(
+            hass,
+            client,
+            usage_days=1,
+            enable_gas=True,
+            gas_prices=[{"from": "2026-07-01", "price": 0.2}],
+        )._async_update_data()
+
+        assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+            pytest.approx([0.0, 20.0])
+        )
+        assert [v for _, v in await recorded(hass, GAS_KWH_STATISTIC_ID)] == [
+            100.0,
+            200.0,
+        ]
+
+    async def test_totals_stay_continuous_across_refreshes_and_changes(self, hass):
+        """Refreshing again gives the same totals, and changing the schedule
+        rewrites past months at their own prices without a jump."""
+        before = local_midnight(date(2026, 5, 1))
+        await record(hass, GAS_KWH_STATISTIC_ID, [(before, 1000.0)])
+        async_publish(
+            hass,
+            GAS_DOLLAR_STATISTIC_ID,
+            "Gas Cost",
+            "NZD",
+            None,
+            [{"start": before, "sum": 50.0}],
+        )
+        client = FakeClient(gas=True)
+        client.gas = [
+            gas_point("100", "2026-06"),
+            gas_point("100", "2026-07"),
+            gas_point("100", "2026-08"),
+        ]
+        old = make_coordinator(
+            hass, client, usage_days=1, enable_gas=True, gas_prices=flat(0.1)
+        )
+        for _ in range(3):
+            await old._async_update_data()
+            assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+                pytest.approx([50.0, 60.0, 70.0, 80.0])
+            )
+
+        changed = make_coordinator(
+            hass,
+            client,
+            usage_days=1,
+            enable_gas=True,
+            gas_prices=[*flat(0.1), {"from": "2026-07-01", "price": 0.3}],
+        )
+        for _ in range(3):
+            await changed._async_update_data()
+            assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+                pytest.approx([50.0, 60.0, 90.0, 120.0])
+            )
+
+        # Removing the change puts the months back at the earlier price.
+        await old._async_update_data()
+        assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+            pytest.approx([50.0, 60.0, 70.0, 80.0])
+        )
+
     async def test_empty_answer_writes_nothing(self, hass):
         client = FakeClient(gas=True)
         with patch.object(coordinator_module, "async_publish") as publish:
             await make_coordinator(
-                hass, client, usage_days=1, enable_gas=True, gas_price_per_kwh=0.1
+                hass, client, usage_days=1, enable_gas=True, gas_prices=flat(0.1)
             )._async_update_data()
         assert not [c for c in publish.call_args_list if "gas" in c.args[1]]
 
@@ -843,7 +999,7 @@ async def test_real_client_end_to_end(recorder_mock, hass, freezer, requests_moc
 
     client = ContactEnergyClient("user@example.com", "pw")
     coordinator = make_coordinator(
-        hass, client, usage_days=3, enable_gas=True, gas_price_per_kwh=0.1
+        hass, client, usage_days=3, enable_gas=True, gas_prices=flat(0.1)
     )
     await coordinator._async_update_data()
     await coordinator._async_update_data()
