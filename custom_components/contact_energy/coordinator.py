@@ -76,6 +76,14 @@ GAP_TOLERANCE = timedelta(days=1)
 # at the start of the window is: a single day can have no usage at all.
 BACKFILL_CHECK_DAYS = 7
 
+# Most days a refresh fetches to fill a gap; following refreshes fetch the
+# rest. Keeps one update from making hundreds of requests.
+MAX_GAP_DAYS_PER_REFRESH = 31
+
+# A day that is no longer recent and has failed on this many separate runs is
+# treated as having no usage, so it stops blocking the days after it.
+MAX_DAY_FAILURES = 3
+
 _ELECTRICITY_IDS = {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID, OFFPEAK_KWH_STATISTIC_ID}
 _GAS_IDS = {GAS_KWH_STATISTIC_ID, GAS_DOLLAR_STATISTIC_ID}
 
@@ -143,6 +151,13 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         self.enable_gas = bool(_option(entry, CONF_ENABLE_GAS, False))
         self.gas_price_per_kwh = gas_price_of(entry)
         self._write_lock = asyncio.Lock()
+        # Gap filling stays off for the refresh made during setup, so setup
+        # never waits on a long fetch; async_load_history turns it on.
+        self._fill_gaps = False
+        # Whether the last refresh stopped short of yesterday to cap its size.
+        self._gap_remaining = False
+        # Failed runs per day, for days that keep failing.
+        self._day_failures: dict[date, int] = {}
 
     async def _async_update_data(self) -> None:
         """Refresh the last few days of electricity, then gas."""
@@ -150,7 +165,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             try:
                 await self.hass.async_add_executor_job(self.client.ensure_signed_in)
                 await self._async_refresh_electricity(
-                    await self._async_days_to_refresh()
+                    *await self._async_days_to_refresh()
                 )
                 if self.enable_gas:
                     await self._async_refresh_gas_or_warn()
@@ -167,40 +182,66 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                     "No Contact Energy account with a contract was found"
                 ) from err
 
-    async def async_backfill(self) -> None:
+    async def async_load_history(self) -> None:
+        """Run after setup, in the background: load or catch up on history.
+
+        Loads the configured history if it isn't recorded. Otherwise, or if
+        that stopped part way, refreshes with gap filling on, repeating while
+        each refresh catches up on a gap, so missing days are fetched now
+        rather than over the next few scheduled updates.
+        """
+        self._fill_gaps = True
+        if await self.async_backfill() or await self._async_gap_start() is None:
+            return
+        for _ in range(MAX_USAGE_DAYS // MAX_GAP_DAYS_PER_REFRESH + 1):
+            await self.async_refresh()
+            if not (self.last_update_success and self._gap_remaining):
+                return
+
+    async def async_backfill(self) -> bool:
         """Load the configured days of history, unless they are already recorded.
 
         If the start of the window isn't recorded, every day is refetched: the
         running totals of later days depend on the earlier ones. If a day
-        fails, the days before it are kept and the failure is logged; the
-        next scheduled refresh fetches the days after them (see
-        _async_days_to_refresh).
+        fails, the days before it are kept and the failure is logged.
+
+        Returns True when nothing more is needed: the history was loaded in
+        full, there is none to load, or Contact refused the password (Home
+        Assistant then asks the user to sign in again). False when it is
+        already recorded or loading stopped part way, so a refresh should
+        catch up on any gap.
         """
         if self.usage_days <= RECENT_DAYS:
-            return
+            return True
         async with self._write_lock:
             if await self._async_history_recorded():
                 _LOGGER.debug("Usage history already recorded; nothing to load")
-                return
+                return False
             _LOGGER.debug("Loading %d days of usage history", self.usage_days)
+            today = contact_today()
             try:
                 await self._async_refresh_electricity(
-                    self.usage_days, show_progress=True
+                    today - timedelta(days=self.usage_days),
+                    self.usage_days,
+                    show_progress=True,
                 )
             except InvalidAuth:
                 _LOGGER.warning(
                     "Loading usage history stopped: Contact Energy refused the password"
                 )
                 self.config_entry.async_start_reauth(self.hass)
+                return True
             except CannotConnect, NoAccount:
                 _LOGGER.warning(
                     "Loading usage history stopped at a failed request; the missing "
                     "days will be fetched again later"
                 )
+                return False
             finally:
                 persistent_notification.async_dismiss(
                     self.hass, PROGRESS_NOTIFICATION_ID
                 )
+            return True
 
     async def _async_history_recorded(self) -> bool:
         """Return whether the start of the configured window is already recorded.
@@ -209,52 +250,86 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         _async_days_to_refresh), so only the oldest days need checking. Any
         hour in the first few days counts, as a day can have no usage.
         """
-        window_start = contact_midnight(
-            contact_today() - timedelta(days=self.usage_days)
+        today = contact_today()
+        window_start = contact_midnight(today - timedelta(days=self.usage_days))
+        # Stop before the days every refresh writes, or a short window would
+        # count the refresh's own days as the history being recorded.
+        check_end = min(
+            window_start + timedelta(days=BACKFILL_CHECK_DAYS),
+            contact_midnight(today - timedelta(days=RECENT_DAYS)),
         )
         return await async_recorded_between(
-            self.hass,
-            KWH_STATISTIC_ID,
-            window_start,
-            window_start + timedelta(days=BACKFILL_CHECK_DAYS),
+            self.hass, KWH_STATISTIC_ID, window_start, check_end
         )
 
-    async def _async_days_to_refresh(self) -> int:
-        """Return how many days the scheduled refresh fetches.
+    async def _async_days_to_refresh(self) -> tuple[date, int]:
+        """Return the first day and number of days the scheduled refresh fetches.
 
-        Normally the last 7 (or fewer if fewer are configured). If the newest
-        hour recorded before them is more than a day older, the refresh also
-        fetches the days since then, up to the configured days of history, so
-        an outage doesn't leave a gap. With nothing recorded at all, the
-        backfill loads the history instead.
+        Normally the last 7 days (or fewer if fewer are configured). With gap
+        filling on, if the newest hour recorded before them is more than a
+        day older, the refresh starts from that hour's day instead, up to the
+        configured days of history, so an outage doesn't leave a gap. It
+        fetches at most MAX_GAP_DAYS_PER_REFRESH days then; the next refresh
+        carries on. With nothing recorded at all, the backfill loads the
+        history instead.
         """
-        days = min(self.usage_days, RECENT_DAYS)
-        if self.usage_days <= days:
-            return days
         today = contact_today()
-        window_start = contact_midnight(today - timedelta(days=days))
+        days = min(self.usage_days, RECENT_DAYS)
+        self._gap_remaining = False
+        if not self._fill_gaps or (first_day := await self._async_gap_start()) is None:
+            return today - timedelta(days=days), days
+        days = (today - first_day).days
+        if days > MAX_GAP_DAYS_PER_REFRESH:
+            days = MAX_GAP_DAYS_PER_REFRESH
+            self._gap_remaining = True
+        _LOGGER.info(
+            "Usage since %s is missing; fetching %d days of it", first_day, days
+        )
+        return first_day, days
+
+    async def _async_gap_start(self) -> date | None:
+        """Return the day to refetch from if days before the usual refresh are missing.
+
+        That is the day of the newest recorded hour, when it is more than a
+        day older than the usual refresh window, but no earlier than the
+        configured days of history. None when nothing is missing, or nothing
+        is recorded at all (the backfill loads the history then).
+        """
+        today = contact_today()
+        if self.usage_days <= RECENT_DAYS:
+            return None
+        window_start = contact_midnight(today - timedelta(days=RECENT_DAYS))
         last = await async_last_recorded_before(
             self.hass, KWH_STATISTIC_ID, window_start
         )
         if last is None or window_start - last <= GAP_TOLERANCE:
-            return days
-        last_day = last.astimezone(CONTACT_TIME_ZONE).date()
-        _LOGGER.info("Usage since %s is missing; fetching it again", last_day)
-        return min(self.usage_days, (today - last_day).days)
+            return None
+        return max(
+            last.astimezone(CONTACT_TIME_ZONE).date(),
+            today - timedelta(days=self.usage_days),
+        )
 
     async def _async_refresh_electricity(
-        self, days: int, *, show_progress: bool = False
+        self, first_day: date, days: int, *, show_progress: bool = False
     ) -> None:
-        """Fetch `days` of hourly usage ending yesterday and rewrite those hours.
+        """Fetch `days` days of hourly usage from first_day and rewrite those hours.
 
-        If a day fails, the days before it are still written and the error is
-        raised; nothing after a failed day is written, so the running totals
-        never skip a day.
+        Days that fail before any day of the run succeeds have nothing before
+        them to keep consistent, so they are skipped. After that, a failed
+        day stops the run: the days before it are written and the error is
+        raised, and nothing after it is written, so the running totals never
+        skip a day. A day that is no longer recent and has failed on
+        MAX_DAY_FAILURES runs is treated as having no usage instead, so a day
+        Contact can never return doesn't block the days after it.
         """
-        first_day = contact_today() - timedelta(days=days)
+        recent_start = contact_today() - timedelta(days=RECENT_DAYS)
         raw: list[dict[str, Any]] = []
+        fetched_a_day = False
+        skipped: list[date] = []
+        first_error: ContactEnergyError | None = None
         failure: ContactEnergyError | None = None
         for i in range(days):
+            day = first_day + timedelta(days=i)
             if i > 0:
                 await asyncio.sleep(REQUEST_SPACING_SECONDS)
             if show_progress and (i % PROGRESS_NOTIFY_EVERY_DAYS == 0 or i == days - 1):
@@ -266,15 +341,42 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                     notification_id=PROGRESS_NOTIFICATION_ID,
                 )
             try:
-                raw.extend(
-                    await self.hass.async_add_executor_job(
-                        self.client.fetch_hourly_usage, first_day + timedelta(days=i)
-                    )
+                day_raw = await self.hass.async_add_executor_job(
+                    self.client.fetch_hourly_usage, day
                 )
-            except ContactEnergyError as err:
+            except InvalidAuth as err:
                 failure = err
                 break
+            except ContactEnergyError as err:
+                failures = self._day_failures[day] = self._day_failures.get(day, 0) + 1
+                if not fetched_a_day:
+                    skipped.append(day)
+                    first_error = first_error or err
+                    continue
+                if day < recent_start and failures >= MAX_DAY_FAILURES:
+                    _LOGGER.warning(
+                        "Contact Energy has failed to return usage for %s %d times; "
+                        "treating it as a day without usage",
+                        day,
+                        failures,
+                    )
+                    continue
+                failure = err
+                break
+            self._day_failures.pop(day, None)
+            fetched_a_day = True
+            raw.extend(day_raw)
 
+        if skipped:
+            if not fetched_a_day and failure is None:
+                failure = first_error
+            elif fetched_a_day:
+                _LOGGER.warning(
+                    "Contact Energy didn't return usage for %d day(s) from %s; "
+                    "skipped them",
+                    len(skipped),
+                    skipped[0],
+                )
         if points := parse_hourly_points(raw):
             await self._async_write_electricity(points)
         if failure is not None:

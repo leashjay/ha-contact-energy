@@ -88,6 +88,13 @@ def make_coordinator(hass, client, **data) -> ContactEnergyCoordinator:
     return ContactEnergyCoordinator(hass, make_entry(hass, data), client)
 
 
+def filling(hass, client, **data) -> ContactEnergyCoordinator:
+    """A coordinator past setup: its refreshes fill gaps."""
+    coordinator = make_coordinator(hass, client, **data)
+    coordinator._fill_gaps = True
+    return coordinator
+
+
 async def recorded(hass, statistic_id):
     """All recorded (local start, sum) rows for a statistic."""
     await async_wait_recording_done(hass)
@@ -625,6 +632,7 @@ class TestBackfill:
 
         del client.errors[days[10]]
         client.days.clear()
+        coordinator._fill_gaps = True
         await coordinator._async_update_data()
 
         assert client.days == days[9:]
@@ -743,12 +751,12 @@ class TestOutages:
         start = contact_midnight(TODAY - timedelta(days=RECENT_DAYS))
         await record(hass, KWH_STATISTIC_ID, [(start - timedelta(hours=1), 5.0)])
         client = FakeClient()
-        await make_coordinator(hass, client, usage_days=90)._async_update_data()
+        await filling(hass, client, usage_days=90)._async_update_data()
         assert len(client.days) == RECENT_DAYS
 
     async def test_nothing_recorded_leaves_history_to_the_backfill(self, hass):
         client = FakeClient()
-        await make_coordinator(hass, client, usage_days=90)._async_update_data()
+        await filling(hass, client, usage_days=90)._async_update_data()
         assert len(client.days) == RECENT_DAYS
 
     async def test_gap_after_an_outage_is_filled(self, hass):
@@ -763,7 +771,7 @@ class TestOutages:
         days = [TODAY - timedelta(days=d) for d in range(21, 0, -1)]
         client.hourly = {d: [hour_point(d, 0, "1.0")] for d in days[1:]}
 
-        await make_coordinator(hass, client, usage_days=90)._async_update_data()
+        await filling(hass, client, usage_days=90)._async_update_data()
 
         assert client.days == days
         assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == [
@@ -777,7 +785,7 @@ class TestOutages:
             [(contact_midnight(TODAY - timedelta(days=40)), 1.0)],
         )
         client = FakeClient()
-        await make_coordinator(hass, client, usage_days=20)._async_update_data()
+        await filling(hass, client, usage_days=20)._async_update_data()
         assert len(client.days) == 20
 
     async def test_totals_survive_an_outage_longer_than_the_lookback(self, hass):
@@ -849,3 +857,251 @@ async def test_real_client_end_to_end(recorder_mock, hass, freezer, requests_moc
     assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
         pytest.approx([10.0, 22.0])
     )
+
+
+# ---------------------------------------------------------------------------
+# Setup, then history in the background (as async_setup_entry runs them)
+# ---------------------------------------------------------------------------
+
+
+def daily(*days, value="1.0"):
+    """One point of `value` kWh at midnight on each NZ day."""
+    return {d: [hour_point(d, 0, value)] for d in days}
+
+
+def days_back(start, end=0):
+    """NZ days from `start` days ago up to `end` days ago, oldest first."""
+    return [TODAY - timedelta(days=d) for d in range(start, end, -1)]
+
+
+async def setup_then_history(coordinator):
+    await coordinator._async_update_data()
+    await coordinator.async_load_history()
+
+
+async def assert_continuous(hass, days):
+    """One row per day, each 1 kWh more than the one before."""
+    rows = await recorded(hass, KWH_STATISTIC_ID)
+    assert [t for t, _ in rows] == [contact_midnight(d) for d in days]
+    assert [v for _, v in rows] == [float(n) for n in range(1, len(days) + 1)]
+
+
+@pytest.mark.usefixtures("nz")
+class TestHistoryAfterSetup:
+    @pytest.mark.parametrize("usage_days", [8, 10, 13, 14, 365])
+    async def test_loads_every_configured_day(self, hass, usage_days):
+        """Regression: with 8 to 13 days, the backfill check saw the days the
+        setup refresh had just written and loaded nothing older."""
+        client = FakeClient()
+        client.hourly = daily(*days_back(usage_days))
+
+        await setup_then_history(make_coordinator(hass, client, usage_days=usage_days))
+
+        await assert_continuous(hass, days_back(usage_days))
+
+    async def test_raising_the_days_loads_the_extra_days(self, hass):
+        client = FakeClient()
+        client.hourly = daily(*days_back(10))
+        await setup_then_history(make_coordinator(hass, client, usage_days=7))
+        await assert_continuous(hass, days_back(7))
+
+        await setup_then_history(make_coordinator(hass, client, usage_days=10))
+
+        await assert_continuous(hass, days_back(10))
+
+    async def test_setup_refresh_never_fills_gaps(self, hass):
+        """Setup mustn't wait on fetching weeks of missed days."""
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [(contact_midnight(TODAY - timedelta(days=60)), 1.0)],
+        )
+        client = FakeClient()
+        await make_coordinator(hass, client, usage_days=365)._async_update_data()
+        assert client.days == days_back(RECENT_DAYS)
+
+    async def test_days_missed_while_off_load_in_the_background(self, hass):
+        """Home Assistant was off for 60 days: setup fetches 7 days, then the
+        background task catches up in capped refreshes."""
+        last = TODAY - timedelta(days=61)
+        await record(hass, KWH_STATISTIC_ID, [(contact_midnight(last), 1.0)])
+        await record_days(hass, TODAY - timedelta(days=365))
+        client = FakeClient()
+        client.hourly = daily(*days_back(60))
+        coordinator = make_coordinator(hass, client, usage_days=365)
+
+        await coordinator._async_update_data()
+        assert client.days == days_back(RECENT_DAYS)
+        client.days.clear()
+        await coordinator.async_load_history()
+
+        # Two refreshes of at most 31 days, each starting from the newest
+        # recorded day.
+        first, second = days_back(61)[:31], days_back(31)
+        assert client.days == first + second
+        rows = await recorded(hass, KWH_STATISTIC_ID)
+        assert [v for _, v in rows[-61:]] == [float(n) for n in range(1, 62)]
+
+    async def test_a_partial_backfill_is_caught_up_straight_away(self, hass):
+        """Without the catch-up refresh, the backfill's totals ended above
+        the setup refresh's, which started at 0: a negative step."""
+        client = FakeClient()
+        client.hourly = daily(*days_back(90))
+        client.fail_once = {TODAY - timedelta(days=40)}
+
+        await setup_then_history(make_coordinator(hass, client, usage_days=90))
+
+        await assert_continuous(hass, days_back(90))
+
+    async def test_no_catch_up_after_a_complete_backfill(self, hass):
+        client = FakeClient()
+        client.hourly = daily(*days_back(30))
+        coordinator = make_coordinator(hass, client, usage_days=30)
+        await coordinator._async_update_data()
+        client.days.clear()
+
+        with patch.object(coordinator, "async_refresh") as refresh:
+            await coordinator.async_load_history()
+
+        refresh.assert_not_called()
+        assert len(client.days) == 30
+
+
+# ---------------------------------------------------------------------------
+# Days that fail
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("nz")
+class TestFailingDays:
+    async def test_failures_before_any_day_succeeds_are_skipped(self, hass, caplog):
+        """E.g. days before the contract started, if Contact errors for them."""
+        client = FakeClient()
+        days = days_back(RECENT_DAYS)
+        client.hourly = daily(*days[2:])
+        client.errors.update({d: CannotConnect() for d in days[:2]})
+
+        await make_coordinator(
+            hass, client, usage_days=RECENT_DAYS
+        )._async_update_data()
+
+        await assert_continuous(hass, days[2:])
+        assert caplog.text.count("didn't return usage for 2 day(s)") == 1
+
+    async def test_every_day_failing_fails_the_refresh(self, hass):
+        client = FakeClient()
+        client.errors.update({d: CannotConnect() for d in days_back(RECENT_DAYS)})
+        with pytest.raises(UpdateFailed):
+            await make_coordinator(
+                hass, client, usage_days=RECENT_DAYS
+            )._async_update_data()
+
+    async def test_an_old_day_failing_on_three_runs_stops_blocking(self, hass, caplog):
+        client = FakeClient()
+        days = days_back(20)
+        bad = days[5]
+        client.hourly = daily(*days)
+        client.errors[bad] = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=20)
+
+        for _ in range(2):
+            with pytest.raises(CannotConnect):
+                await coordinator._async_refresh_electricity(days[0], 20)
+            assert len(await recorded(hass, KWH_STATISTIC_ID)) == 5
+        await coordinator._async_refresh_electricity(days[0], 20)
+
+        good = [d for d in days if d != bad]
+        await assert_continuous(hass, good)
+        assert f"failed to return usage for {bad} 3 times" in caplog.text
+
+    async def test_failures_only_count_once_per_run_and_reset_on_success(self, hass):
+        client = FakeClient()
+        days = days_back(20)
+        client.hourly = daily(*days)
+        client.errors[days[5]] = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=20)
+        for _ in range(2):
+            with pytest.raises(CannotConnect):
+                await coordinator._async_refresh_electricity(days[0], 20)
+        del client.errors[days[5]]
+        await coordinator._async_refresh_electricity(days[0], 20)
+        assert coordinator._day_failures == {}
+
+        client.errors[days[5]] = CannotConnect()
+        with pytest.raises(CannotConnect):
+            await coordinator._async_refresh_electricity(days[0], 20)
+
+    async def test_a_recent_day_keeps_blocking(self, hass):
+        """Recent days may simply not be published yet: never skip them."""
+        client = FakeClient()
+        days = days_back(RECENT_DAYS)
+        client.hourly = daily(*days)
+        client.errors[days[3]] = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=RECENT_DAYS)
+        for _ in range(4):
+            with pytest.raises(UpdateFailed):
+                await coordinator._async_update_data()
+        await assert_continuous(hass, days[:3])
+
+    async def test_a_refused_password_is_never_skipped(self, hass):
+        client = FakeClient()
+        client.errors[TODAY - timedelta(days=RECENT_DAYS)] = InvalidAuth()
+        with pytest.raises(ConfigEntryAuthFailed):
+            await make_coordinator(
+                hass, client, usage_days=RECENT_DAYS
+            )._async_update_data()
+        assert len(client.days) == 1
+
+    async def test_gap_filling_is_capped_per_refresh(self, hass):
+        last = TODAY - timedelta(days=100)
+        await record(hass, KWH_STATISTIC_ID, [(contact_midnight(last), 1.0)])
+        client = FakeClient()
+        client.hourly = daily(*days_back(99))
+        coordinator = filling(hass, client, usage_days=365)
+
+        await coordinator._async_update_data()
+        assert client.days == [last + timedelta(days=i) for i in range(31)]
+        assert coordinator._gap_remaining
+
+        client.days.clear()
+        await coordinator._async_update_data()
+        assert client.days[0] == last + timedelta(days=30)
+        assert len(client.days) == 31
+
+
+@pytest.mark.usefixtures("nz")
+async def test_no_extra_refresh_when_history_is_complete(hass):
+    client = FakeClient()
+    client.hourly = daily(*days_back(30))
+    await setup_then_history(make_coordinator(hass, client, usage_days=30))
+
+    coordinator = make_coordinator(hass, client, usage_days=30)
+    await coordinator._async_update_data()
+    client.days.clear()
+    with patch.object(coordinator, "async_refresh") as refresh:
+        await coordinator.async_load_history()
+    refresh.assert_not_called()
+    assert client.days == []
+
+
+@pytest.mark.usefixtures("nz")
+async def test_no_gap_filling_within_the_refresh_window(hass):
+    await record(
+        hass, KWH_STATISTIC_ID, [(contact_midnight(TODAY - timedelta(days=60)), 1.0)]
+    )
+    client = FakeClient()
+    await filling(hass, client, usage_days=5)._async_update_data()
+    assert client.days == days_back(5)
+
+
+@pytest.mark.usefixtures("nz")
+async def test_refused_password_after_skipped_days_still_asks_to_sign_in(hass):
+    client = FakeClient()
+    days = days_back(RECENT_DAYS)
+    client.errors[days[0]] = CannotConnect()
+    client.errors[days[1]] = InvalidAuth()
+    with pytest.raises(ConfigEntryAuthFailed):
+        await make_coordinator(
+            hass, client, usage_days=RECENT_DAYS
+        )._async_update_data()
+    assert client.days == days[:2]

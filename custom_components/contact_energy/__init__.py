@@ -25,7 +25,8 @@ async def async_setup_entry(
 
     The first refresh signs in and loads the last few days. If Contact can't
     be reached, Home Assistant retries setup later; if it refuses the
-    password, Home Assistant asks the user to sign in again.
+    password, Home Assistant asks the user to sign in again. Older history,
+    and any days missed while Home Assistant was off, load in the background.
     """
     _warn_if_several_entries(hass)
     client = ContactEnergyClient(entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
@@ -34,7 +35,7 @@ async def async_setup_entry(
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_create_background_task(
-        hass, coordinator.async_backfill(), name=f"{DOMAIN}_usage_backfill"
+        hass, coordinator.async_load_history(), name=f"{DOMAIN}_usage_backfill"
     )
     return True
 

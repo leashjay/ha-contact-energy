@@ -1,9 +1,12 @@
 """Test helpers shared by the Home Assistant level tests."""
 
-from datetime import date
+from datetime import date, datetime
 import time
+from zoneinfo import ZoneInfo
 
-from custom_components.contact_energy.api import NoAccount, Session
+from custom_components.contact_energy.api import CannotConnect, NoAccount, Session
+
+NZ = ZoneInfo("Pacific/Auckland")
 
 
 class FakeClient:
@@ -21,6 +24,8 @@ class FakeClient:
         self.hourly: dict[date, list[dict]] = {}
         self.gas: list[dict] = []
         self.errors: dict[object, Exception] = {}
+        # Days that fail on the next request only.
+        self.fail_once: set[date] = set()
         self.days: list[date] = []
         self.gas_requests: list[tuple[date, date]] = []
         self.sign_in_calls = 0
@@ -39,6 +44,9 @@ class FakeClient:
             time.sleep(0.002)
         if day in self.errors:
             raise self.errors[day]
+        if day in self.fail_once:
+            self.fail_once.discard(day)
+            raise CannotConnect
         return self.hourly.get(day, [])
 
     def fetch_gas_usage(self, start: date, end: date) -> list[dict]:
@@ -51,8 +59,10 @@ class FakeClient:
 
 
 def hour_point(day, hour, value, dollars="0.10", offpeak="0.00"):
+    """A usage point as Contact sends it, at New Zealand time for that day."""
+    start = datetime(day.year, day.month, day.day, hour, tzinfo=NZ)
     return {
-        "date": f"{day.isoformat()}T{hour:02d}:00:00.000+1300",
+        "date": start.strftime("%Y-%m-%dT%H:%M:%S.000%z"),
         "value": value,
         "dollarValue": dollars,
         "offpeakValue": offpeak,
