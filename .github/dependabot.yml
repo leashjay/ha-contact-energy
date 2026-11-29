@@ -1,11 +1,15 @@
 # Keeps the CI actions and the dev/test dependencies current. Updates arrive as
-# pull requests to review; nothing is merged automatically.
+# one grouped pull request per ecosystem each month, to review during a
+# maintenance pass; nothing is merged automatically. Security updates are
+# separate (repository setting) and still arrive as soon as they're published.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci"
     groups:
@@ -15,7 +19,9 @@ updates:
   - package-ecosystem: pip
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "deps"
     groups:
