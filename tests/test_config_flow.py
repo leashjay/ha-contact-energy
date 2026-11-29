@@ -1,76 +1,140 @@
-"""Tests for Contact Energy config flow."""
+"""Tests for the setup, reauth and options flows."""
 
+from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import voluptuous as vol
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
+from homeassistant.helpers.selector import TextSelector
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
-from custom_components.contact_energy.config_flow import (
-    ContactEnergyConfigFlow,
-    ContactEnergyOptionsFlow,
-)
-from custom_components.contact_energy.const import (
-    CONF_ENABLE_GAS,
-    CONF_GAS_PRICE_PER_KWH,
-    CONF_USAGE_DAYS,
-    DOMAIN,
-)
+from custom_components.contact_energy.config_flow import ContactEnergyConfigFlow
+from custom_components.contact_energy.const import DOMAIN
+
+from .conftest import HA_FIXTURES
+
+pytestmark = HA_FIXTURES
+
+USER_INPUT = {
+    "email": "User@Example.com",
+    "password": "secret",
+    "usage_days": 10,
+    "enable_gas": True,
+    "gas_price_per_kwh": 0.2,
+}
 
 
-def _make_flow():
-    flow = ContactEnergyConfigFlow()
-    flow.hass = MagicMock()
-    flow.hass.async_add_executor_job = AsyncMock(side_effect=lambda f, *args: f(*args))
-    return flow
+@pytest.fixture
+def client_cls() -> Generator[MagicMock]:
+    """The client class the flow builds; sign_in succeeds unless told otherwise."""
+    with patch(
+        "custom_components.contact_energy.config_flow.ContactEnergyClient"
+    ) as cls:
+        yield cls
 
 
-class TestConfigFlowStructure:
-    def test_domain(self):
-        assert ContactEnergyConfigFlow.DOMAIN == DOMAIN
+@pytest.fixture
+def setup_entry() -> Generator[AsyncMock]:
+    """Don't really set up the entry the flow creates."""
+    with patch(
+        "custom_components.contact_energy.async_setup_entry", return_value=True
+    ) as mock:
+        yield mock
 
+
+def schema_fields(result) -> dict:
+    return {
+        str(key): (key, value) for key, value in result["data_schema"].schema.items()
+    }
+
+
+def make_entry(hass: HomeAssistant, **kwargs) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Contact Energy",
+        unique_id="user@example.com",
+        version=1,
+        minor_version=2,
+        data={
+            "email": "User@Example.com",
+            "password": "old",
+            "usage_days": 10,
+            "enable_gas": False,
+            "gas_price_per_kwh": 0.0,
+        },
+        **kwargs,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def start(hass: HomeAssistant):
+    return await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+
+
+# ---------------------------------------------------------------------------
+# Setting up
+# ---------------------------------------------------------------------------
+
+
+class TestUserStep:
     def test_version(self):
-        assert ContactEnergyConfigFlow.VERSION == 1
+        assert (
+            ContactEnergyConfigFlow.VERSION,
+            ContactEnergyConfigFlow.MINOR_VERSION,
+        ) == (
+            1,
+            2,
+        )
 
-
-class TestAsyncStepUser:
-    async def test_shows_form_with_no_input(self):
-        flow = _make_flow()
-        result = await flow.async_step_user()
-        assert result["type"] == "form"
+    async def test_shows_the_form(self, hass):
+        result = await start(hass)
+        assert result["type"] is FlowResultType.FORM
         assert result["step_id"] == "user"
         assert result["errors"] == {}
 
-    async def test_valid_credentials_create_entry(self):
-        flow = _make_flow()
-        with patch(
-            "custom_components.contact_energy.config_flow.ContactEnergyApi"
-        ) as mock_api_cls:
-            mock_api_cls.return_value.authenticate.return_value = None
-            result = await flow.async_step_user(
-                {"email": "user@example.com", "password": "secret", "usage_days": 10}
-            )
+    async def test_email_and_password_use_selectors_with_autocomplete(self, hass):
+        fields = schema_fields(await start(hass))
 
-        assert result["type"] == "create_entry"
-        assert result["title"] == "user@example.com"
-        assert result["data"]["email"] == "user@example.com"
+        email = fields["email"][1]
+        password = fields["password"][1]
+        assert isinstance(email, TextSelector)
+        assert isinstance(password, TextSelector)
+        assert (email.config["type"], email.config["autocomplete"]) == (
+            "email",
+            "username",
+        )
+        assert (password.config["type"], password.config["autocomplete"]) == (
+            "password",
+            "current-password",
+        )
 
-    async def test_enable_gas_defaults_stored_in_entry(self):
-        flow = _make_flow()
-        with patch(
-            "custom_components.contact_energy.config_flow.ContactEnergyApi"
-        ) as mock_api_cls:
-            mock_api_cls.return_value.authenticate.return_value = None
-            result = await flow.async_step_user(
-                {
-                    "email": "user@example.com",
-                    "password": "secret",
-                    "usage_days": 10,
-                    "enable_gas": True,
-                }
-            )
+    async def test_defaults(self, hass):
+        fields = schema_fields(await start(hass))
+        assert fields["usage_days"][0].default() == 90
+        assert fields["enable_gas"][0].default() is False
+        assert fields["gas_price_per_kwh"][0].default() == 0.0
 
-        assert result["data"]["enable_gas"] is True
+    async def test_creates_the_entry(self, hass, client_cls, setup_entry):
+        result = await start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], USER_INPUT
+        )
+
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert result["title"] == "Contact Energy"
+        assert result["data"] == USER_INPUT
+        entry = result["result"]
+        assert entry.unique_id == "user@example.com"
+        assert (entry.version, entry.minor_version) == (1, 2)
+        client_cls.assert_called_once_with("User@Example.com", "secret")
+        client_cls.return_value.sign_in.assert_called_once_with()
+        setup_entry.assert_awaited_once()
 
     @pytest.mark.parametrize(
         ("error", "expected"),
@@ -81,105 +145,207 @@ class TestAsyncStepUser:
             (RuntimeError("boom"), "unknown"),
         ],
     )
-    async def test_sign_in_failure_shows_matching_error(self, error, expected):
-        flow = _make_flow()
-        with patch(
-            "custom_components.contact_energy.config_flow.ContactEnergyApi"
-        ) as mock_api_cls:
-            mock_api_cls.return_value.authenticate.side_effect = error
-            result = await flow.async_step_user(
-                {"email": "user@example.com", "password": "secret", "usage_days": 10}
-            )
-
-        assert result["type"] == "form"
-        assert result["errors"]["base"] == expected
-
-    async def test_unique_id_is_lowercased_email(self):
-        flow = _make_flow()
-        with (
-            patch(
-                "custom_components.contact_energy.config_flow.ContactEnergyApi"
-            ) as mock_api_cls,
-            patch.object(flow, "async_set_unique_id", AsyncMock()) as set_id,
-        ):
-            mock_api_cls.return_value.authenticate.return_value = None
-            await flow.async_step_user(
-                {"email": "User@Example.com", "password": "secret", "usage_days": 10}
-            )
-
-        set_id.assert_awaited_once_with("user@example.com")
-
-    async def test_already_configured_aborts_before_signing_in(self):
-        class _Abort(Exception):
-            pass
-
-        flow = _make_flow()
-        with (
-            patch(
-                "custom_components.contact_energy.config_flow.ContactEnergyApi"
-            ) as mock_api_cls,
-            patch.object(flow, "_abort_if_unique_id_configured", side_effect=_Abort),
-            pytest.raises(_Abort),
-        ):
-            await flow.async_step_user(
-                {"email": "user@example.com", "password": "secret", "usage_days": 10}
-            )
-
-        mock_api_cls.assert_not_called()
-
-
-def _make_options_flow(data=None, options=None):
-    flow = ContactEnergyOptionsFlow()
-    flow.config_entry = MagicMock(
-        data=data or {"email": "user@example.com", "password": "secret"},
-        options=options or {},
-    )
-    return flow
-
-
-class TestOptionsFlow:
-    def test_get_options_flow_returns_options_flow(self):
-        result = ContactEnergyConfigFlow.async_get_options_flow(MagicMock())
-        assert isinstance(result, ContactEnergyOptionsFlow)
-
-    async def test_shows_form_with_no_input(self):
-        flow = _make_options_flow()
-        result = await flow.async_step_init()
-        assert result["type"] == "form"
-        assert result["step_id"] == "init"
-
-    async def test_form_defaults_fall_back_to_original_setup_data(self):
-        flow = _make_options_flow(
-            data={"usage_days": 10, "enable_gas": False, "gas_price_per_kwh": 0.0},
-            options={},
+    async def test_sign_in_failure_shows_the_error_and_can_recover(
+        self, hass, client_cls, setup_entry, error, expected
+    ):
+        client_cls.return_value.sign_in.side_effect = error
+        result = await start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], USER_INPUT
         )
-        vol.Optional.reset_mock()
-        await flow.async_step_init()
-        defaults = {
-            call.args[0]: call.kwargs.get("default")
-            for call in vol.Optional.call_args_list
-        }
-        assert defaults[CONF_USAGE_DAYS] == 10
-        assert defaults[CONF_ENABLE_GAS] is False
-        assert defaults[CONF_GAS_PRICE_PER_KWH] == 0.0
 
-    async def test_form_defaults_prefer_existing_options_over_setup_data(self):
-        flow = _make_options_flow(
-            data={"usage_days": 10, "enable_gas": False, "gas_price_per_kwh": 0.0},
+        assert result["type"] is FlowResultType.FORM
+        assert result["errors"] == {"base": expected}
+
+        client_cls.return_value.sign_in.side_effect = None
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], USER_INPUT
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+
+    async def test_unexpected_error_is_logged_without_the_password(
+        self, hass, client_cls, caplog
+    ):
+        client_cls.return_value.sign_in.side_effect = RuntimeError("boom")
+        result = await start(hass)
+        await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
+        assert "Unexpected error while signing in" in caplog.text
+        assert "secret" not in caplog.text
+
+    async def test_single_entry_only(self, hass, client_cls):
+        make_entry(hass)
+        result = await start(hass)
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "single_instance_allowed"
+        client_cls.assert_not_called()
+
+    async def test_already_configured_aborts_before_signing_in(self, hass, client_cls):
+        """single_config_entry stops this in the UI; the unique ID check is
+        what stops it before credentials are sent to Contact."""
+        make_entry(hass)
+        with patch(
+            "homeassistant.config_entries.ConfigEntries.async_has_entries",
+            return_value=False,
+        ):
+            result = await start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], dict(USER_INPUT, email="USER@example.com")
+        )
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "already_configured"
+        client_cls.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Signing in again
+# ---------------------------------------------------------------------------
+
+
+class TestReauth:
+    async def test_asks_for_the_password_only(self, hass):
+        entry = make_entry(hass)
+        result = await entry.start_reauth_flow(hass)
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "reauth_confirm"
+        fields = schema_fields(result)
+        assert list(fields) == ["password"]
+        assert fields["password"][1].config["type"] == "password"
+
+    async def test_new_password_is_checked_saved_and_the_entry_reloaded(
+        self, hass, client_cls, setup_entry
+    ):
+        entry = make_entry(hass)
+        result = await entry.start_reauth_flow(hass)
+
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"password": "new"}
+        )
+        await hass.async_block_till_done()
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "reauth_successful"
+        client_cls.assert_called_once_with("User@Example.com", "new")
+        assert entry.data == {
+            "email": "User@Example.com",
+            "password": "new",
+            "usage_days": 10,
+            "enable_gas": False,
+            "gas_price_per_kwh": 0.0,
+        }
+        setup_entry.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (InvalidAuth, "invalid_auth"),
+            (NoAccount, "no_account"),
+            (CannotConnect, "cannot_connect"),
+            (ValueError, "unknown"),
+        ],
+    )
+    async def test_failure_keeps_the_old_password(
+        self, hass, client_cls, setup_entry, error, expected
+    ):
+        client_cls.return_value.sign_in.side_effect = error
+        entry = make_entry(hass)
+        result = await entry.start_reauth_flow(hass)
+
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"password": "wrong"}
+        )
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "reauth_confirm"
+        assert result["errors"] == {"base": expected}
+        assert entry.data["password"] == "old"
+        setup_entry.assert_not_awaited()
+
+    async def test_after_a_refused_password_at_startup(self, hass, client_cls):
+        """End to end: setup fails with a refused password, the user enters a
+        new one, and the entry loads."""
+        entry = make_entry(hass)
+        with patch(
+            "custom_components.contact_energy.ContactEnergyClient"
+        ) as setup_client:
+            setup_client.return_value.ensure_signed_in.side_effect = InvalidAuth
+            await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+            assert entry.state is ConfigEntryState.SETUP_ERROR
+            (flow,) = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+            setup_client.return_value.ensure_signed_in.side_effect = None
+            setup_client.return_value.fetch_hourly_usage.return_value = []
+            setup_client.return_value.session.gas_contract = None
+            with patch(
+                "custom_components.contact_energy.coordinator.ContactEnergyCoordinator.async_backfill",
+                AsyncMock(),
+            ):
+                result = await hass.config_entries.flow.async_configure(
+                    flow["flow_id"], {"password": "new"}
+                )
+                await hass.async_block_till_done()
+
+        assert result["reason"] == "reauth_successful"
+        assert entry.state is ConfigEntryState.LOADED
+        assert setup_client.call_args.args == ("User@Example.com", "new")
+
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+
+
+class TestOptions:
+    async def test_defaults_fall_back_to_what_was_entered_at_setup(self, hass):
+        entry = make_entry(hass)
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "init"
+        fields = schema_fields(result)
+        assert fields["usage_days"][0].default() == 10
+        assert fields["enable_gas"][0].default() is False
+        assert fields["gas_price_per_kwh"][0].default() == 0.0
+
+    async def test_defaults_prefer_current_options(self, hass):
+        entry = make_entry(
+            hass,
             options={"usage_days": 90, "enable_gas": True, "gas_price_per_kwh": 0.12},
         )
-        vol.Optional.reset_mock()
-        await flow.async_step_init()
-        defaults = {
-            call.args[0]: call.kwargs.get("default")
-            for call in vol.Optional.call_args_list
-        }
-        assert defaults[CONF_USAGE_DAYS] == 90
-        assert defaults[CONF_ENABLE_GAS] is True
-        assert defaults[CONF_GAS_PRICE_PER_KWH] == 0.12
+        fields = schema_fields(
+            await hass.config_entries.options.async_init(entry.entry_id)
+        )
+        assert fields["usage_days"][0].default() == 90
+        assert fields["enable_gas"][0].default() is True
+        assert fields["gas_price_per_kwh"][0].default() == 0.12
 
-    async def test_submitting_creates_entry_with_new_options(self):
-        flow = _make_options_flow()
-        result = await flow.async_step_init({"usage_days": 365, "enable_gas": True})
-        assert result["type"] == "create_entry"
-        assert result["data"] == {"usage_days": 365, "enable_gas": True}
+    @pytest.mark.parametrize(
+        "bad", [{"usage_days": 0}, {"usage_days": 366}, {"gas_price_per_kwh": -1}]
+    )
+    async def test_out_of_range_values_are_refused(self, hass, bad):
+        entry = make_entry(hass)
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        with pytest.raises(InvalidData):
+            await hass.config_entries.options.async_configure(result["flow_id"], bad)
+
+    async def test_saving_changed_options_reloads_the_entry(self, hass, setup_entry):
+        entry = make_entry(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        setup_entry.reset_mock()
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"usage_days": 365, "enable_gas": True}
+        )
+        await hass.async_block_till_done()
+
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert entry.options == {
+            "usage_days": 365,
+            "enable_gas": True,
+            "gas_price_per_kwh": 0.0,
+        }
+        setup_entry.assert_awaited_once()
