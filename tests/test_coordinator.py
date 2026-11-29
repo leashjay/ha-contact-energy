@@ -1,7 +1,9 @@
 """Tests for the coordinator: refresh, gas, backfill and error mapping."""
 
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timedelta
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1082,6 +1084,127 @@ async def test_no_extra_refresh_when_history_is_complete(hass):
         await coordinator.async_load_history()
     refresh.assert_not_called()
     assert client.days == []
+
+
+# ---------------------------------------------------------------------------
+# End to end: the real client, the coordinator and a mocked Contact API
+# ---------------------------------------------------------------------------
+
+
+class MockContact:
+    """Contact's API in requests-mock: one electricity contract (10) serving
+    1 kWh an hour for every NZ day, and a gas contract (20) listed first."""
+
+    def __init__(self, requests_mock):
+        from custom_components.contact_energy.api import URL_BASE
+
+        self.mock = requests_mock
+        self.base = URL_BASE
+        self.tokens = iter(f"tok{n}" for n in range(1, 100))
+        self.refused = False
+        self.stale_tokens: set[str] = set()
+        self.login = requests_mock.post(f"{URL_BASE}/login/v2", json=self._login)
+        requests_mock.post(f"{URL_BASE}/login/v2/refresh", json={"session": "sess"})
+        requests_mock.get(
+            f"{URL_BASE}/customer/v2",
+            json={
+                "accounts": [
+                    {"id": 7, "contracts": [{"contractId": 20}, {"contractId": 10}]}
+                ]
+            },
+        )
+        self.electricity = requests_mock.post(
+            f"{URL_BASE}/usage/v2/10", json=self._electricity
+        )
+        requests_mock.post(f"{URL_BASE}/usage/v2/20", status_code=502)
+
+    def _login(self, request, context):
+        if self.refused:
+            context.status_code = 401
+            return {"statusCode": 1501}
+        return {"token": next(self.tokens)}
+
+    def _electricity(self, request, context):
+        if request.headers["authorization"] in self.stale_tokens:
+            context.status_code = 502
+            return None
+        day = date.fromisoformat(request.qs["from"][0])
+        return [hour_point(day, h, "1.0") for h in range(24)]
+
+    def usage_days(self):
+        """Days requested from the electricity contract, in order."""
+        return [
+            date.fromisoformat(r.qs["from"][0])
+            for r in self.electricity.request_history
+        ]
+
+
+@pytest.fixture
+async def contact(recorder_mock, hass, freezer, requests_mock):
+    await hass.config.async_set_time_zone("UTC")
+    freezer.move_to(NOW)
+    return MockContact(requests_mock)
+
+
+def real(hass, **data):
+    return make_coordinator(hass, ContactEnergyClient("user@example.com", "pw"), **data)
+
+
+async def hourly_totals(hass):
+    return [v for _, v in await recorded(hass, KWH_STATISTIC_ID)]
+
+
+class TestEndToEnd:
+    async def test_setup_then_backfill_then_skip_on_the_next_start(self, hass, contact):
+        await setup_then_history(real(hass, usage_days=10))
+
+        assert await hourly_totals(hass) == [float(n) for n in range(1, 241)]
+        first_start = len(contact.usage_days())
+
+        await setup_then_history(real(hass, usage_days=10))
+
+        # Next start: the probe, then the usual 7 days; no backfill.
+        assert len(contact.usage_days()) - first_start == 1 + RECENT_DAYS
+        assert await hourly_totals(hass) == [float(n) for n in range(1, 241)]
+
+    async def test_gap_after_an_outage_is_filled(self, hass, contact, freezer):
+        await setup_then_history(real(hass, usage_days=30))
+        freezer.tick(timedelta(days=20))
+
+        await setup_then_history(real(hass, usage_days=30))
+
+        rows = await recorded(hass, KWH_STATISTIC_ID)
+        assert rows[0][0] == contact_midnight(TODAY - timedelta(days=30))
+        assert rows[-1][0] == contact_midnight(TODAY + timedelta(days=19)) + timedelta(
+            hours=23
+        )
+        assert [v for _, v in rows] == [float(n) for n in range(1, 50 * 24 + 1)]
+
+    async def test_usage_retry_after_502_with_an_old_token(self, hass, contact):
+        coordinator = real(hass, usage_days=RECENT_DAYS)
+        await coordinator._async_update_data()
+        session = coordinator.client.session
+        contact.stale_tokens.add(session.token)
+        coordinator.client._session = replace(session, issued_at=time.monotonic() - 120)
+
+        await coordinator._async_update_data()
+
+        assert contact.login.call_count == 2
+        assert coordinator.client.session.token == "tok2"
+        assert await hourly_totals(hass) == [float(n) for n in range(1, 7 * 24 + 1)]
+
+    async def test_refused_password_stops_signing_in(self, hass, contact):
+        coordinator = real(hass, usage_days=RECENT_DAYS)
+        contact.refused = True
+
+        with pytest.raises(ConfigEntryAuthFailed):
+            await coordinator._async_update_data()
+        assert contact.login.call_count == 1
+        with pytest.raises(ConfigEntryAuthFailed):
+            await coordinator._async_update_data()
+
+        assert contact.login.call_count == 1
+        assert contact.usage_days() == []
 
 
 @pytest.mark.usefixtures("nz")
