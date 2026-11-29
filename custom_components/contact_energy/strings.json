@@ -15,10 +15,13 @@
         },
         "error": {
             "invalid_auth": "Invalid email address or password.",
-            "cannot_connect": "Unable to connect to the Contact Energy API. Check your internet connection."
+            "no_account": "Signed in, but no Contact Energy account with a contract was found on this login.",
+            "cannot_connect": "Unable to connect to the Contact Energy API. Check your internet connection.",
+            "unknown": "Unexpected error. Check the Home Assistant log for details."
         },
         "abort": {
-            "already_configured": "This Contact Energy account is already configured."
+            "already_configured": "This Contact Energy account is already configured.",
+            "single_instance_allowed": "Contact Energy is already set up. Only one Contact Energy login is supported."
         }
     },
     "options": {

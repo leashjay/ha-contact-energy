@@ -2,8 +2,10 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import voluptuous as vol
 
+from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
 from custom_components.contact_energy.config_flow import (
     ContactEnergyConfigFlow,
     ContactEnergyOptionsFlow,
@@ -44,7 +46,7 @@ class TestAsyncStepUser:
         with patch(
             "custom_components.contact_energy.config_flow.ContactEnergyApi"
         ) as mock_api_cls:
-            mock_api_cls.return_value.login.return_value = True
+            mock_api_cls.return_value.authenticate.return_value = None
             result = await flow.async_step_user(
                 {"email": "user@example.com", "password": "secret", "usage_days": 10}
             )
@@ -58,7 +60,7 @@ class TestAsyncStepUser:
         with patch(
             "custom_components.contact_energy.config_flow.ContactEnergyApi"
         ) as mock_api_cls:
-            mock_api_cls.return_value.login.return_value = True
+            mock_api_cls.return_value.authenticate.return_value = None
             result = await flow.async_step_user(
                 {
                     "email": "user@example.com",
@@ -70,31 +72,60 @@ class TestAsyncStepUser:
 
         assert result["data"]["enable_gas"] is True
 
-    async def test_bad_credentials_show_invalid_auth_error(self):
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (InvalidAuth, "invalid_auth"),
+            (NoAccount, "no_account"),
+            (CannotConnect, "cannot_connect"),
+            (RuntimeError("boom"), "unknown"),
+        ],
+    )
+    async def test_sign_in_failure_shows_matching_error(self, error, expected):
         flow = _make_flow()
         with patch(
             "custom_components.contact_energy.config_flow.ContactEnergyApi"
         ) as mock_api_cls:
-            mock_api_cls.return_value.login.return_value = False
-            result = await flow.async_step_user(
-                {"email": "user@example.com", "password": "wrong", "usage_days": 10}
-            )
-
-        assert result["type"] == "form"
-        assert result["errors"]["base"] == "invalid_auth"
-
-    async def test_api_exception_shows_cannot_connect_error(self):
-        flow = _make_flow()
-        with patch(
-            "custom_components.contact_energy.config_flow.ContactEnergyApi"
-        ) as mock_api_cls:
-            mock_api_cls.return_value.login.side_effect = Exception("timeout")
+            mock_api_cls.return_value.authenticate.side_effect = error
             result = await flow.async_step_user(
                 {"email": "user@example.com", "password": "secret", "usage_days": 10}
             )
 
         assert result["type"] == "form"
-        assert result["errors"]["base"] == "cannot_connect"
+        assert result["errors"]["base"] == expected
+
+    async def test_unique_id_is_lowercased_email(self):
+        flow = _make_flow()
+        with (
+            patch(
+                "custom_components.contact_energy.config_flow.ContactEnergyApi"
+            ) as mock_api_cls,
+            patch.object(flow, "async_set_unique_id", AsyncMock()) as set_id,
+        ):
+            mock_api_cls.return_value.authenticate.return_value = None
+            await flow.async_step_user(
+                {"email": "User@Example.com", "password": "secret", "usage_days": 10}
+            )
+
+        set_id.assert_awaited_once_with("user@example.com")
+
+    async def test_already_configured_aborts_before_signing_in(self):
+        class _Abort(Exception):
+            pass
+
+        flow = _make_flow()
+        with (
+            patch(
+                "custom_components.contact_energy.config_flow.ContactEnergyApi"
+            ) as mock_api_cls,
+            patch.object(flow, "_abort_if_unique_id_configured", side_effect=_Abort),
+            pytest.raises(_Abort),
+        ):
+            await flow.async_step_user(
+                {"email": "user@example.com", "password": "secret", "usage_days": 10}
+            )
+
+        mock_api_cls.assert_not_called()
 
 
 def _make_options_flow(data=None, options=None):
