@@ -4,7 +4,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from custom_components.contact_energy.api import ContactEnergyApi
+from custom_components.contact_energy.api import (
+    CannotConnect,
+    ContactEnergyApi,
+    InvalidAuth,
+    NoAccount,
+)
 
 
 @pytest.fixture()
@@ -19,16 +24,20 @@ def api():
 
 class TestLogin:
     @patch("custom_components.contact_energy.api.requests.post")
-    def test_success_stores_token_and_calls_refresh(self, mock_post, api):
+    def test_success_stores_token_and_loads_account(self, mock_post, api):
         mock_post.return_value = MagicMock(
             status_code=200, json=lambda: {"token": "tok123"}
         )
-        with patch.object(api, "refresh_session", return_value=True) as mock_refresh:
+        with (
+            patch.object(api, "_request_session") as mock_session,
+            patch.object(api, "_load_accounts") as mock_accounts,
+        ):
             result = api.login()
 
         assert result is True
         assert api._api_token == "tok123"
-        mock_refresh.assert_called_once()
+        mock_session.assert_called_once()
+        mock_accounts.assert_called_once()
 
     @patch("custom_components.contact_energy.api.requests.post")
     def test_failure_returns_false(self, mock_post, api):
@@ -594,7 +603,10 @@ class TestExpiredToken:
     @patch("custom_components.contact_energy.api.requests.post")
     def test_login_records_token_time(self, mock_post, api):
         mock_post.return_value = MagicMock(status_code=200, json=lambda: {"token": "t"})
-        with patch.object(api, "refresh_session"):
+        with (
+            patch.object(api, "_request_session"),
+            patch.object(api, "_load_accounts"),
+        ):
             assert api.login() is True
         assert api._token_time is not None
 
@@ -649,3 +661,133 @@ class TestExpiredToken:
         mock_post.return_value = MagicMock(status_code=200, json=lambda: [])
         with patch.object(api, "login", return_value=False):
             assert api.get_usage(2026, 11, 20) == []
+
+
+# ---------------------------------------------------------------------------
+# authenticate()
+# ---------------------------------------------------------------------------
+
+
+def _response(status, body=None):
+    return MagicMock(status_code=status, json=lambda: body)
+
+
+_ACCOUNTS = {"accounts": [{"id": 1, "contracts": [{"contractId": 2}]}]}
+
+
+class TestAuthenticate:
+    @patch("custom_components.contact_energy.api.requests.get")
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_success_sets_token_session_and_contract(self, mock_post, mock_get, api):
+        mock_post.side_effect = [
+            _response(200, {"token": "tok"}),
+            _response(200, {"session": "sess"}),
+        ]
+        mock_get.return_value = _response(200, _ACCOUNTS)
+        api.authenticate()
+        assert (api._api_token, api._api_session) == ("tok", "sess")
+        assert (api._accountId, api._contractId) == (1, 2)
+
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_refused_password_raises_invalid_auth(self, mock_post, api):
+        mock_post.return_value = _response(401)
+        with pytest.raises(InvalidAuth):
+            api.authenticate()
+
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_network_error_at_sign_in_raises_cannot_connect(self, mock_post, api):
+        import requests
+
+        mock_post.side_effect = requests.ConnectionError("boom")
+        with pytest.raises(CannotConnect):
+            api.authenticate()
+
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_session_failure_raises_cannot_connect(self, mock_post, api):
+        mock_post.side_effect = [_response(200, {"token": "tok"}), _response(500)]
+        with pytest.raises(CannotConnect):
+            api.authenticate()
+
+    @patch("custom_components.contact_energy.api.requests.get")
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_account_lookup_failure_raises_cannot_connect(
+        self, mock_post, mock_get, api
+    ):
+        mock_post.side_effect = [
+            _response(200, {"token": "tok"}),
+            _response(200, {"session": "sess"}),
+        ]
+        mock_get.return_value = _response(503)
+        with pytest.raises(CannotConnect):
+            api.authenticate()
+
+    @patch("custom_components.contact_energy.api.requests.get")
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_no_account_raises_no_account(self, mock_post, mock_get, api):
+        mock_post.side_effect = [
+            _response(200, {"token": "tok"}),
+            _response(200, {"session": "sess"}),
+        ]
+        mock_get.return_value = _response(200, {"accounts": []})
+        with pytest.raises(NoAccount):
+            api.authenticate()
+
+    @patch("custom_components.contact_energy.api.requests.get")
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_login_returns_false_when_no_account(self, mock_post, mock_get, api):
+        mock_post.side_effect = [
+            _response(200, {"token": "tok"}),
+            _response(200, {"session": "sess"}),
+        ]
+        mock_get.return_value = _response(200, {"accounts": []})
+        assert api.login() is False
+
+    @patch("custom_components.contact_energy.api.requests.get")
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_concurrent_sign_ins_do_not_overlap(self, mock_post, mock_get, api):
+        import threading
+        import time
+
+        active = 0
+        most_active = 0
+        counter = threading.Lock()
+
+        def slow(response):
+            def call(*args, **kwargs):
+                nonlocal active, most_active
+                with counter:
+                    active += 1
+                    most_active = max(most_active, active)
+                time.sleep(0.02)
+                with counter:
+                    active -= 1
+                return response
+
+            return call
+
+        token = _response(200, {"token": "tok"})
+        session = _response(200, {"session": "sess"})
+        mock_post.side_effect = lambda url, **kw: slow(
+            session if url.endswith("/refresh") else token
+        )()
+        mock_get.side_effect = slow(_response(200, _ACCOUNTS))
+
+        threads = [threading.Thread(target=api.login) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert most_active == 1
+        assert api._contractId == 2
+
+
+class TestProbeDoesNotSignIn:
+    @patch("custom_components.contact_energy.api.requests.post")
+    def test_probe_with_old_token_and_502_does_not_sign_in(self, mock_post):
+        api = _aged_api(3600)
+        mock_post.return_value = _response(502)
+        with _fake_login(api) as login:
+            assert api._find_hourly_contract([10, 20]) == ""
+        login.assert_not_called()
+        assert mock_post.call_count == 2

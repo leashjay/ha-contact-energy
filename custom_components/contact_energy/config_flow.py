@@ -1,10 +1,12 @@
 """Config flow for Contact Energy."""
 
+import logging
+
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 
-from .api import ContactEnergyApi
+from .api import CannotConnect, ContactEnergyApi, InvalidAuth, NoAccount
 from .const import (
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
@@ -13,6 +15,8 @@ from .const import (
     DOMAIN,
     MAX_USAGE_DAYS,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 _USAGE_DAYS_VALIDATOR = vol.All(int, vol.Range(min=1, max=MAX_USAGE_DAYS))
 
@@ -43,19 +47,25 @@ class ContactEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         if user_input is not None:
+            await self.async_set_unique_id(user_input[CONF_EMAIL].lower())
+            self._abort_if_unique_id_configured()
             api = ContactEnergyApi(user_input[CONF_EMAIL], user_input[CONF_PASSWORD])
             try:
-                result = await self.hass.async_add_executor_job(api.login)
-                if result:
-                    await self.async_set_unique_id(user_input[CONF_EMAIL].lower())
-                    self._abort_if_unique_id_configured()
-                    return self.async_create_entry(
-                        title=user_input[CONF_EMAIL],
-                        data=user_input,
-                    )
+                await self.hass.async_add_executor_job(api.authenticate)
+            except InvalidAuth:
                 errors["base"] = "invalid_auth"
-            except Exception:  # noqa: BLE001
+            except NoAccount:
+                errors["base"] = "no_account"
+            except CannotConnect:
                 errors["base"] = "cannot_connect"
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Unexpected error while signing in to Contact Energy")
+                errors["base"] = "unknown"
+            else:
+                return self.async_create_entry(
+                    title=user_input[CONF_EMAIL],
+                    data=user_input,
+                )
 
         return self.async_show_form(
             step_id="user",

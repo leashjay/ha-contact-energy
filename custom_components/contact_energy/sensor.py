@@ -39,6 +39,9 @@ _LOGGER = logging.getLogger(__name__)
 # window sooner than the data can actually change.
 SCAN_INTERVAL = timedelta(hours=6)
 
+# The electricity and gas sensors share one API object; update them one at a time.
+PARALLEL_UPDATES = 1
+
 # Spacing between per-day usage requests during backfill, to avoid bursting
 # the API with hundreds of back-to-back requests (e.g. a 365-day history load).
 _USAGE_REQUEST_DELAY_SECONDS = 0.2
@@ -349,7 +352,7 @@ class ContactEnergyUsageSensor(SensorEntity):
                 has_sum=True,
                 name="Electricity Usage",
                 source=DOMAIN,
-                statistic_id=f"{DOMAIN}:energy_consumption",
+                statistic_id=KWH_STATISTIC_ID,
                 unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
                 unit_class="energy",
             ),
@@ -364,7 +367,7 @@ class ContactEnergyUsageSensor(SensorEntity):
                 has_sum=True,
                 name="Electricity Cost",
                 source=DOMAIN,
-                statistic_id=f"{DOMAIN}:energy_consumption_dollars",
+                statistic_id=DOLLAR_STATISTIC_ID,
                 unit_of_measurement=currency,
                 unit_class=None,
             ),
@@ -379,7 +382,7 @@ class ContactEnergyUsageSensor(SensorEntity):
                 has_sum=True,
                 name="Special Rates",
                 source=DOMAIN,
-                statistic_id=f"{DOMAIN}:free_energy_consumption",
+                statistic_id=OFFPEAK_KWH_STATISTIC_ID,
                 unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
                 unit_class="energy",
             ),
