@@ -114,7 +114,9 @@ Contact Energy doesn't report a gas cost, so the integration works it out from t
 ## How it works
 
 - **Every 6 hours** the integration re-reads the **last 7 days**, because Contact's newest days are still being finalised. Gas, which Contact reports by month, is re-read for the last 24 months at the same time.
-- **History** older than 7 days is loaded in the background after setup, and only if it isn't recorded yet, so restarting Home Assistant doesn't reload a year of usage. If any day can't be fetched, nothing from that run is written, so your totals never get gaps; it tries again next time.
+- **History** older than 7 days is loaded in the background after setup, and only if it isn't recorded yet, so restarting Home Assistant doesn't reload a year of usage. (If your account is newer than the days of history you chose, there's nothing to find for the oldest days, so it reloads on each start.)
+- **Missed days:** if a day can't be fetched, the days before it are kept and the rest are fetched at the next update. If Contact can't be reached for a while, the next update fetches everything missed, up to your days of history, so your totals don't get gaps.
+- **Days are New Zealand days,** whatever time zone Home Assistant uses, because that's how Contact reports them.
 - **Signing in:** Contact's sign-in expires after a few hours, so the integration signs in again once its sign-in is 30 minutes old, and once more if Contact returns a server error. If Contact can't be reached when Home Assistant starts, Home Assistant retries setup later.
 - **Where the numbers go:** into Home Assistant's **long-term statistics**, not into sensors. The **Contact Energy Usage** and **Contact Energy Gas Usage** entities are hidden and always read `0`: they only exist so the integration has entities. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**.
 - Each update carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative.
