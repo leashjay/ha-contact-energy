@@ -15,7 +15,7 @@ body:
     id: version
     attributes:
       label: Integration version
-      description: "Settings → Devices & services → Contact Energy shows it under the integration's name."
+      description: "Shown on the Contact Energy page in the Marketplace (or HACS). For a manual install, it's the `version` in `manifest.json`."
       placeholder: "2.2.0"
     validations:
       required: true
@@ -64,6 +64,14 @@ body:
       label: Debug logs
       description: |
         Turn on debug logging (Settings → Devices & services → Contact Energy → ⋮ → Enable debug logging), reproduce the problem, then turn it off again. Home Assistant downloads the log; paste the lines that mention `contact_energy`, with personal details removed.
+
+        If setup itself fails, that menu isn't there yet: add this to `configuration.yaml`, restart, try again, and copy the lines from Settings → System → Logs.
+
+        ```yaml
+        logger:
+          logs:
+            custom_components.contact_energy: debug
+        ```
       render: text
     validations:
       required: true

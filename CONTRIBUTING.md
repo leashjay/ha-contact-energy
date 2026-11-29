@@ -21,11 +21,11 @@ This integration is maintained in spare time, in periodic batches rather than da
 
 5. Open the pull request and fill in the template. If you can, test against a live Home Assistant and say which account type you used.
 
-The code targets Python 3.14, as Home Assistant does. The tests never contact Contact Energy. The README's **Development** section covers the dev container and running a local Home Assistant.
+The code targets Python 3.14, as Home Assistant does. The tests never contact Contact Energy. The **Development** notes in the README's **Contributing** section cover the dev container and running a local Home Assistant.
 
 ## Keep your login out of the repo
 
-Your Contact Energy email and password end up in a few local files while you develop. All of them are gitignored; never commit or share them:
+Your Contact Energy login and real usage data end up in a few local files while you develop. All of them are gitignored; never commit or share them:
 
 - `.env`, which the dev scripts read.
 - `config/.storage/core.config_entries`, where the local Home Assistant stores the login you set up the integration with.

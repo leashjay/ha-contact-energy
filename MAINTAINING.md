@@ -18,7 +18,7 @@ Nothing needs watching. Two things arrive by email and are worth a look when the
    - close it (`duplicate`, `wontfix`), saying why.
 
    Close `needs-info` issues that haven't had a reply since the last pass, with a note that they can be reopened.
-3. **Pull requests:** review contributors' PRs. For a first-time contributor, GitHub waits for you to approve the CI run (**Approve and run workflows**) before checks start.
+3. **Pull requests:** review contributors' PRs. For a first-time contributor, GitHub may wait for you to approve the CI run (**Approve and run workflows**) before checks start.
 4. **Dependabot:** merge the monthly grouped PRs once CI is green. If one fails, the failure is usually a new Ruff rule or a Home Assistant change: fix it on the Dependabot branch or close the PR and note it in an issue.
 5. **Home Assistant changes:** skim the [developer blog](https://developers.home-assistant.io/blog) since the last pass for deprecations that affect custom integrations.
 6. **Scheduled workflows:** GitHub turns scheduled workflows off after 60 days without activity in the repo. If the **Actions** tab shows Validate as disabled, re-enable it.
@@ -38,6 +38,8 @@ Nothing needs watching. Two things arrive by email and are worth a look when the
 3. The **Release** workflow stamps the version into `manifest.json`, builds `contact_energy.zip`, creates the release with generated notes and the zip attached, and publishes it. HACS and the Marketplace pick it up from there.
 4. Edit the release notes if they need a plain-English summary at the top.
 
+If you push a wrong tag (a typo, or a commit that isn't on `main`, which the workflow refuses), delete it with your admin bypass (`git push origin :refs/tags/v2.2.0` and `git tag -d v2.2.0`) and tag again. If a broken release was already published, leave it and release the next patch number instead.
+
 Don't create the release in the GitHub UI or with `gh release create` first: once a release is published (and immutable releases are on), the zip can't be added to it, and the workflow stops with an error.
 
 Use a patch version (2.2.1) for fixes, a minor version (2.3.0) for new features or behaviour changes, and a major version for changes that need users to do something.
@@ -47,6 +49,6 @@ Use a patch version (2.2.1) for fixes, a minor version (2.3.0) for new features 
 These protect users' Contact Energy logins as much as the code, since everyone who installs a release runs it with their password. Check they're still on now and then:
 
 - **Ruleset "main: require CI":** Lint, Tests, Hassfest and HACS must pass; no force-pushes or deleting `main`. Admins can bypass.
-- **Tag ruleset:** release tags can't be moved or deleted, so a release always installs the code it was built from.
+- **Tag ruleset:** release tags can't be moved or deleted (admins can bypass to remove a mistaken tag), so a release always installs the code it was built from.
 - **Immutable releases:** published releases and their zips can't be changed.
 - **Private vulnerability reporting**, **Dependabot security updates**, **secret scanning with push protection** and **CodeQL default setup** are on (Settings → Security).
