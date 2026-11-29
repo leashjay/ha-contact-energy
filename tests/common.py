@@ -3,7 +3,7 @@
 from datetime import date
 import time
 
-from custom_components.contact_energy.api import Session
+from custom_components.contact_energy.api import NoAccount, Session
 
 
 class FakeClient:
@@ -43,6 +43,8 @@ class FakeClient:
 
     def fetch_gas_usage(self, start: date, end: date) -> list[dict]:
         self.gas_requests.append((start, end))
+        if self.session is None or self.session.gas_contract is None:
+            raise NoAccount
         if "gas" in self.errors:
             raise self.errors["gas"]
         return self.gas
