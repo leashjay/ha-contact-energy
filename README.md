@@ -133,6 +133,9 @@ Older versions also exposed a "Contact Energy Usage" sensor with a `total` state
 | The **Contact Energy Usage** entity shows `0` or is hidden | Expected. The data is in statistics, not in the entity. See [How it works](#how-it-works) |
 | No data for today or yesterday | Contact Energy publishes about 2 days late |
 | "Invalid email address or password" | Check you can sign in at myaccount.contact.co.nz |
+| "Unable to connect to the Contact Energy API" | Contact's API couldn't be reached or gave an unusable answer. Check the connection and try again later |
+| "No Contact Energy account with a contract was found" | The sign-in worked, but the login has no account with a contract (for example a closed account) |
+| "Only one Contact Energy login is supported" | Contact Energy is already set up. Remove the existing entry first to switch logins |
 | Log shows "Failed to fetch usage …: HTTP 502" every refresh and no new data | Versions up to 2.1.2 never signed in again after Contact expired the sign-in (about 6 hours after starting). Update, or reload the integration as a stopgap |
 | Gas shows no data | Gas tracking is off by default; turn it on in **Configure**. Gas is detected as the account's contract that is not electricity (see below) |
 | Older days look too low after upgrading | Raise **Days of usage history** in **Configure** to backfill them (see [Upgrading](#upgrading-from-201-or-earlier)) |
@@ -140,7 +143,7 @@ Older versions also exposed a "Contact Energy Usage" sensor with a `total` state
 ### Known limitations
 
 - **Gas contract detection is a heuristic.** The API gives no field for a contract's fuel type, and on some dual-fuel accounts gas is listed first. The integration takes the contract that returns hourly usage data as electricity and the other as gas. If no contract, or more than one, returns data, it keeps the listed order. If yours is something else (for example a second meter), gas tracking may create a sensor with no data, or fail quietly. Please open an issue if you hit this.
-- **One account only:** the first account on your login.
+- **One account only:** one Contact Energy login per Home Assistant, and the first account on that login.
 - **Gas is monthly.** The Energy Dashboard shows each month's gas as one spike at the start of the month, not spread over the days.
 
 ## Roadmap
@@ -162,7 +165,7 @@ The code targets Python 3.14, as Home Assistant does. Opening this repo in VS Co
 ```bash
 cp .env.example .env     # add your Contact Energy credentials
 bash scripts/develop     # start Home Assistant at http://localhost:8123
-bash scripts/lint        # run Ruff linter
+bash scripts/lint        # run Ruff (lint fixes and formatting)
 python -m pytest tests/  # run unit tests
 ```
 

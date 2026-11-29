@@ -1,61 +1,29 @@
-# Contribution guidelines
+# Contributing
 
-Contributing to this project should be as easy and transparent as possible, whether it's:
+Bug reports, ideas and pull requests are welcome.
 
-- Reporting a bug
-- Discussing the current state of the code
-- Submitting a fix
-- Proposing new features
+- **Bugs and feature requests:** [open an issue](../../issues/new/choose). For a bug, include your Home Assistant and integration versions, whether you have electricity only or electricity and gas, and the relevant lines from the log (with your email address removed).
+- **Security problems:** don't open an issue. See [SECURITY.md](SECURITY.md).
 
-## Github is used for everything
+## Pull requests
 
-Github is used to host code, to track issues and feature requests, as well as accept pull requests.
+1. Fork the repo and branch from `main`.
+2. Make your change, with tests for any change to `api.py`, `sensor.py` or `config_flow.py`.
+3. Update the README if the change affects setup, behaviour or troubleshooting.
+4. Run the same checks as CI:
 
-Pull requests are the best way to propose changes to the codebase.
+   ```bash
+   bash scripts/lint        # ruff check --fix and ruff format
+   ruff check . && ruff format --check .
+   python -m pytest tests/
+   ```
 
-1. Fork the repo and create your branch from `main`.
-2. If you've changed something, update the documentation.
-3. Make sure your code lints (using `bash scripts/lint`).
-4. Test you contribution.
-5. Issue that pull request!
+5. Open the pull request and fill in the template. If you could, test against a live Home Assistant and say which account type you used.
 
-## Any contributions you make will be under the MIT Software License
+The code targets Python 3.14, as Home Assistant does. The README's **Development** section covers the dev container and running a local Home Assistant.
 
-In short, when you submit code changes, your submissions are understood to be under the same [MIT License](http://choosealicense.com/licenses/mit/) that covers the project. Feel free to contact the maintainers if that's a concern.
+Never commit `.env`, `config/secrets.yaml` or anything under `raw_data/`: they hold your Contact Energy login and real usage data. Redact any real response you turn into a test fixture.
 
-## Report bugs using Github's [issues](../../issues)
+## Licence
 
-GitHub issues are used to track public bugs.
-Report a bug by [opening a new issue](../../issues/new/choose); it's that easy!
-
-## Write bug reports with detail, background, and sample code
-
-**Great Bug Reports** tend to have:
-
-- A quick summary and/or background
-- Steps to reproduce
-  - Be specific!
-  - Give sample code if you can.
-- What you expected would happen
-- What actually happens
-- Notes (possibly including why you think this might be happening, or stuff you tried that didn't work)
-
-People *love* thorough bug reports. I'm not even kidding.
-
-## Use a Consistent Coding Style
-
-Use [black](https://github.com/ambv/black) to make sure the code follows the style.
-
-## Test your code modification
-
-This custom component is based on [integration_blueprint template](https://github.com/ludeeus/integration_blueprint).
-
-It comes with development environment in a container, easy to launch
-if you use Visual Studio Code. With this container you will have a stand alone
-Home Assistant instance running and already configured with the included
-[`configuration.yaml`](./config/configuration.yaml)
-file.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under its MIT License.
+Contributions are made under the project's [MIT License](LICENSE).
