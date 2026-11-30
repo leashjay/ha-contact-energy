@@ -641,6 +641,49 @@ class TestRefreshGas:
             pytest.approx([50.0, 60.0, 70.0, 80.0])
         )
 
+    async def test_removing_the_last_price_writes_no_cost(self, hass):
+        """Without this the old totals would stay, still charging the old
+        price, while the options say those months now cost nothing."""
+        before = local_midnight(date(2026, 5, 1))
+        async_publish(
+            hass,
+            GAS_DOLLAR_STATISTIC_ID,
+            "Gas Cost",
+            "NZD",
+            None,
+            [{"start": before, "sum": 50.0}],
+        )
+        client = FakeClient(gas=True)
+        client.gas = [gas_point("100", "2026-06"), gas_point("100", "2026-07")]
+        await make_coordinator(
+            hass, client, usage_days=1, enable_gas=True, gas_prices=flat(0.1)
+        )._async_update_data()
+        assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+            pytest.approx([50.0, 60.0, 70.0])
+        )
+
+        removed = make_coordinator(
+            hass, client, usage_days=1, enable_gas=True, gas_prices=[]
+        )
+        for _ in range(2):
+            await removed._async_update_data()
+            assert [v for _, v in await recorded(hass, GAS_DOLLAR_STATISTIC_ID)] == (
+                pytest.approx([50.0, 50.0, 50.0])
+            )
+
+    async def test_no_cost_written_if_none_was_ever_recorded(self, hass):
+        before = local_midnight(date(2026, 5, 1))
+        await record(hass, GAS_DOLLAR_STATISTIC_ID, [(before, 5.0)])
+        client = FakeClient(gas=True)
+        client.gas = [gas_point("100", "2026-06")]
+        with patch.object(
+            coordinator_module, "async_publish", wraps=async_publish
+        ) as publish:
+            await make_coordinator(
+                hass, client, usage_days=1, enable_gas=True
+            )._async_update_data()
+        assert GAS_DOLLAR_STATISTIC_ID not in [c.args[1] for c in publish.mock_calls]
+
     async def test_empty_answer_writes_nothing(self, hass):
         client = FakeClient(gas=True)
         with patch.object(coordinator_module, "async_publish") as publish:

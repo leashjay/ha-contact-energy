@@ -471,10 +471,12 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
     async def _async_refresh_gas(self) -> None:
         """Rewrite the last 24 months of gas usage, and its cost if prices are set.
 
-        Each month is costed at the price in effect on its first day, so rewriting older months keeps the price that applied
-        then. A month before the first price costs nothing: it is still
-        written, so a removed price doesn't leave its old running totals
-        behind.
+        Each month is costed at the price in effect on its first day, so
+        rewriting older months keeps the price that applied then. A month
+        before the first price costs nothing: it is still written, so a
+        removed price doesn't leave its old running totals behind. With no
+        prices at all, the cost is written as 0 only if some was recorded
+        (the last price was removed); otherwise it isn't written.
         """
         session = self.client.session
         if session is None or session.gas_contract is None:
@@ -502,7 +504,12 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 ((p.start, p.kwh) for p in points), baselines[GAS_KWH_STATISTIC_ID]
             ),
         )
-        if self.gas_prices:
+        if self.gas_prices or await async_recorded_between(
+            self.hass,
+            GAS_DOLLAR_STATISTIC_ID,
+            points[0].start,
+            contact_midnight(today + timedelta(days=1)),
+        ):
             async_publish(
                 self.hass,
                 GAS_DOLLAR_STATISTIC_ID,
