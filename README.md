@@ -67,7 +67,7 @@ Click **Add integration** above, or go to **Settings → Devices & services → 
 | Email address / Password | | The login you use for Contact Energy's website or app |
 | Days of usage history | 90 | 1 to 365. The last 7 days load during setup; the rest loads in the background, with a progress notification. Days missed while Home Assistant was off also load in the background |
 | Track gas usage | off | For dual-fuel accounts |
-| Gas price per kWh | 0 | Contact reports no gas cost, so this is the only way to get one. `0` skips gas cost |
+| Gas price per kWh | 0 | Optional. Contact reports no gas cost, so this is the only way to get one. Applies to all your gas usage until you add a price change (see below). `0` skips gas cost |
 
 Only one Contact Energy login can be set up. Everything except the login can be changed later under **Settings → Devices & services → Contact Energy → Configure**. Raising the days of history loads the extra days in the background.
 
@@ -105,9 +105,11 @@ Hours in a genuinely free period add to **Electricity Usage** (kWh) but not to *
 </details>
 
 <details>
-<summary><b>Gas cost is an estimate</b></summary>
+<summary><b>Gas cost and price changes</b></summary>
 
-Contact Energy doesn't report a gas cost, so the integration works it out from the price you set in **Configure** (kWh × price). Changing the price recalculates the last 24 months of gas cost at the new price, so it isn't a record of what you paid if your price has changed.
+Contact Energy doesn't report a gas cost, so the integration works it out as kWh × your price per kWh. It's an estimate: daily charges and discounts aren't included.
+
+When your gas price changes, record it with the date it applies from: **Configure → Add a gas price change**. Each month is costed at the price in effect on its first day, so earlier months keep the price you paid then. **Remove a gas price change** undoes one, and the menu lists your prices. Months before your first price have no cost.
 
 </details>
 
