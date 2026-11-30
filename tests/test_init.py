@@ -433,6 +433,52 @@ class TestGasPriceMigration:
         assert entry.options == {"gas_prices": [{"from": "2000-01-01", "price": 0.12}]}
 
     async def test_current_entries_are_left_alone(self, hass):
-        entry = entry_with(hass, minor_version=3, options={"gas_price_per_kwh": 0.12})
+        options = {"gas_prices": [], "gas_price_per_kwh": 0.12}
+        entry = entry_with(hass, minor_version=3, options=options)
         await setup(hass, entry)
-        assert entry.options == {"gas_price_per_kwh": 0.12}
+        assert entry.options == options
+
+
+class TestRollBackAndForward:
+    """2.2.0 loads a 1.3 entry and, if its options are saved, replaces them
+    with a single gas price and no schedule. Coming back must keep that price."""
+
+    async def test_a_price_saved_by_the_older_version_becomes_the_schedule(
+        self, hass, client
+    ):
+        entry = entry_with(
+            hass,
+            minor_version=3,
+            options={"usage_days": 30, "enable_gas": True, "gas_price_per_kwh": 0.2},
+        )
+        assert await setup(hass, entry)
+
+        assert entry.options == {
+            "usage_days": 30,
+            "enable_gas": True,
+            "gas_prices": [{"from": "2000-01-01", "price": 0.2}],
+        }
+        assert entry.runtime_data.gas_prices == [(date(2000, 1, 1), 0.2)]
+        assert entry.minor_version == 3
+
+    async def test_a_setup_price_left_in_the_data(self, hass):
+        entry = entry_with(hass, minor_version=3, data={"gas_price_per_kwh": 0.3})
+        await setup(hass, entry)
+        assert entry.options == {"gas_prices": [{"from": "2000-01-01", "price": 0.3}]}
+        assert "gas_price_per_kwh" not in entry.data
+
+    async def test_saved_without_a_price(self, hass):
+        entry = entry_with(
+            hass, minor_version=3, options={"usage_days": 30, "gas_price_per_kwh": 0}
+        )
+        await setup(hass, entry)
+        assert entry.options == {"usage_days": 30, "gas_prices": []}
+
+    async def test_does_not_reload_the_entry(self, hass):
+        entry = entry_with(hass, minor_version=3, options={"gas_price_per_kwh": 0.2})
+        with patch(
+            "custom_components.contact_energy.ContactEnergyCoordinator",
+            wraps=ContactEnergyCoordinator,
+        ) as made:
+            await setup(hass, entry)
+        assert made.call_count == 1

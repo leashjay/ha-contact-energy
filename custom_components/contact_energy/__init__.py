@@ -37,6 +37,13 @@ async def async_setup_entry(
     and any days missed while Home Assistant was off, load in the background.
     """
     _warn_if_several_entries(hass)
+    if CONF_GAS_PRICES not in entry.options:
+        # Version 2.2.0 or earlier ran on this entry after it was migrated and
+        # saved its options without the schedule (it only knows a single
+        # price). Fold that price back in, as the migration does.
+        data, options = _with_gas_schedule(entry)
+        hass.config_entries.async_update_entry(entry, data=data, options=options)
+        _LOGGER.info("Moved a single gas price into the gas price schedule")
     client = ContactEnergyClient(entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
     coordinator = ContactEnergyCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
@@ -91,20 +98,32 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.config_entries.async_update_entry(entry, minor_version=2)
         _LOGGER.debug("Migrated config entry to version 1.2")
     if entry.version == 1 and entry.minor_version < 3:
-        data = dict(entry.data)
-        options = dict(entry.options)
-        from_data = data.pop(CONF_GAS_PRICE_PER_KWH, None)
-        from_options = options.pop(CONF_GAS_PRICE_PER_KWH, None)
-        price = _price(from_options if from_options is not None else from_data)
-        options.setdefault(
-            CONF_GAS_PRICES,
-            [{"from": GAS_PRICE_FROM_START, "price": price}] if price > 0 else [],
-        )
+        data, options = _with_gas_schedule(entry)
         hass.config_entries.async_update_entry(
             entry, data=data, options=options, minor_version=3
         )
         _LOGGER.debug("Migrated config entry to version 1.3")
     return True
+
+
+def _with_gas_schedule(entry: ConfigEntry) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the entry's data and options with a single gas price made a schedule.
+
+    The price comes from the options, or the setup data if the options don't
+    have one, and is removed from both. Above 0 it becomes one entry from
+    2000-01-01, so every month keeps the price it had; otherwise the schedule
+    is empty. A schedule already in the options is kept.
+    """
+    data = dict(entry.data)
+    options = dict(entry.options)
+    from_data = data.pop(CONF_GAS_PRICE_PER_KWH, None)
+    from_options = options.pop(CONF_GAS_PRICE_PER_KWH, None)
+    price = _price(from_options if from_options is not None else from_data)
+    options.setdefault(
+        CONF_GAS_PRICES,
+        [{"from": GAS_PRICE_FROM_START, "price": price}] if price > 0 else [],
+    )
+    return data, options
 
 
 def _price(value: Any) -> float:
