@@ -440,11 +440,7 @@ async def async_days_with_usage(
     end: datetime,
     time_zone: tzinfo,
 ) -> set[date]:
-    """Return the days (in time_zone) with any usage recorded from start to end.
-
-    Hours without usage don't count: days Contact had nothing for are
-    written with flat totals, including days before an account started.
-    """
+    """Return the days (in time_zone) with usage recorded from start to end."""
     rows = await get_recorder_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,

@@ -474,13 +474,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
             self._offpeak_hours = offpeak_hours_of(recent, CONTACT_TIME_ZONE)
 
     async def _async_keep_bill_current(self, signed_in: bool) -> None:
-        """Read the bill even though the usage update failed.
-
-        A day Contact can't supply fails the update until it loads, which
-        can take days; the bill sensors keep their value meanwhile, so the
-        bill is still read on its usual schedule rather than going stale.
-        Not after a failed sign-in, as the bill request would fail too.
-        """
+        """Read the bill after a failed usage update, unless signing in failed."""
         if signed_in:
             self.data = replace(self.data, bill=await self._async_fetch_bill_or_keep())
 

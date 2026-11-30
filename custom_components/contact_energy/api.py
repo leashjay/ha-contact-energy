@@ -165,10 +165,8 @@ class ContactEnergyClient:
         # answers a range with only its first day; once that is seen, this
         # client asks for one day per request.
         self._use_ranges = True
-        # Whether a range request failed in this run (since forget_range):
-        # the rest of the run then asks for one day per request, so a
-        # failing range isn't retried for every day, and the next run tries
-        # ranges again, as a failure may be passing.
+        # Whether a range request failed in this run (since forget_range); the
+        # rest of the run then asks for one day per request.
         self._range_failed = False
         self._range: _RangeFetch | None = None
         self._range_lock = threading.Lock()
@@ -297,11 +295,7 @@ class ContactEnergyClient:
         return parse_bill(data)
 
     def forget_range(self) -> None:
-        """Drop the days kept from a range request, so the next call fetches afresh.
-
-        Called at the start of each run, which also tries ranges again after
-        a failed range request.
-        """
+        """Drop the days kept from a range request and allow ranges again."""
         with self._range_lock:
             self._range = None
             self._range_failed = False

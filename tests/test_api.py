@@ -988,8 +988,6 @@ class TestRangeFetching:
         assert api.requests()[7:] == [(d, d) for d in later]
 
     def test_unpublished_days_with_valueless_hours_keep_ranges(self, client, contact):
-        """A day the range left out that comes back on its own with hours but
-        no values has no usage yet either: not a dishonoured range."""
         days = week()
         api = RangeContact(contact, published=days[:5])
         api.placeholders = {days[5], days[6]}
@@ -1052,8 +1050,6 @@ class TestRangeFetching:
         assert len(api.requests()) == 14
 
     def test_the_next_run_tries_a_range_again_after_one_failed(self, client, contact):
-        """A failing range may be passing (a timeout, a 5xx): it costs one
-        run day-by-day requests, not every run until Home Assistant restarts."""
         days = week()
         api = RangeContact(contact, published=days)
         api.fail[(str(days[0]), str(days[-1]))] = 502

@@ -1659,8 +1659,6 @@ class TestSensorData:
         assert updates
 
     async def test_the_bill_is_read_while_usage_fails(self, hass):
-        """A stuck day fails every update until it loads; the bill sensors
-        keep their value meanwhile, so the bill mustn't go stale."""
         client = FakeClient()
         client.errors[contact_today() - timedelta(days=1)] = CannotConnect()
         client.bill = BILL
@@ -1771,8 +1769,6 @@ class TestSensorData:
         assert data.history_days == 1
 
     async def test_history_stored_counts_only_days_with_usage(self, hass):
-        """Days Contact had nothing for (e.g. before the account started) are
-        written with flat totals; they aren't history."""
         client = FakeClient()
         client.hourly = daily(*days_back(2))
         coordinator = make_coordinator(hass, client, usage_days=7)
