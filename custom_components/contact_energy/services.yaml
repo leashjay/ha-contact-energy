@@ -1,0 +1,12 @@
+rebuild_history:
+  fields:
+    days:
+      required: false
+      example: 90
+      selector:
+        number:
+          min: 1
+          max: 365
+          step: 1
+          mode: box
+          unit_of_measurement: days
