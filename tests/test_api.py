@@ -1,7 +1,7 @@
 """Tests for ContactEnergyClient, with Contact's API mocked by requests-mock."""
 
 from dataclasses import fields, is_dataclass, replace
-from datetime import date
+from datetime import date, timedelta
 import threading
 import time
 
@@ -10,6 +10,7 @@ import requests
 
 from custom_components.contact_energy.api import (
     API_KEYS,
+    RANGE_CACHE_SECONDS,
     TOKEN_JUST_ISSUED,
     TOKEN_MAX_AGE,
     URL_BASE,
@@ -880,3 +881,230 @@ class TestDataMinimisation:
         client.sign_in()
         client.fetch_hourly_usage(date(2026, 5, 1))
         assert not [r for r in contact.mock.request_history if "/accounts" in r.path]
+
+
+# ---------------------------------------------------------------------------
+# Date ranges: one request for several days, with a check every day is there
+# ---------------------------------------------------------------------------
+
+D1 = date(2026, 5, 1)
+
+
+def point_on(day, hour=0, value="1.0"):
+    return {
+        "date": f"{day.isoformat()}T{hour:02d}:00:00.000+1200",
+        "value": value,
+    }
+
+
+def week(first=D1, days=7):
+    return [first + timedelta(days=i) for i in range(days)]
+
+
+class RangeContact:
+    """The usage endpoint for contract 2: points for each day in `published`,
+    answering a range with every day (honoured) or only the first day."""
+
+    def __init__(self, contact, *, honoured=True, published=()):
+        self.honoured = honoured
+        self.published = set(published)
+        self.fail: dict[tuple[str, str], int] = {}
+        self.usage = contact.mock.post(usage_url(2), json=self._answer)
+
+    def _answer(self, request, context):
+        first = date.fromisoformat(request.qs["from"][0])
+        last = date.fromisoformat(request.qs["to"][0])
+        if (status := self.fail.get((str(first), str(last)))) is not None:
+            context.status_code = status
+            return None
+        if not self.honoured:
+            last = first
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        return [point_on(d, h) for d in days if d in self.published for h in (0, 1)]
+
+    def requests(self):
+        return [
+            (date.fromisoformat(r.qs["from"][0]), date.fromisoformat(r.qs["to"][0]))
+            for r in self.usage.request_history
+        ]
+
+
+def walk(client, days):
+    """Ask for each day in turn, as the coordinator does; return points per day."""
+    return {d: client.fetch_hourly_usage(d, days[-1]) for d in days}
+
+
+class TestRangeFetching:
+    def test_an_honoured_range_is_one_request(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days)
+
+        got = walk(client, days)
+
+        assert api.requests() == [(days[0], days[-1])]
+        assert got == {d: [point_on(d, 0), point_on(d, 1)] for d in days}
+        assert client._ranges_honoured
+
+    def test_unpublished_recent_days_are_not_a_dishonoured_range(self, client, contact):
+        """The last two days aren't published yet (Contact's lag). They are
+        checked one by one, come back empty too, and ranges stay in use."""
+        days = week()
+        api = RangeContact(contact, published=days[:5])
+
+        got = walk(client, days)
+
+        assert api.requests() == [
+            (days[0], days[-1]),
+            (days[5], days[5]),
+            (days[6], days[6]),
+        ]
+        assert got[days[5]] == got[days[6]] == []
+        assert client._ranges_honoured
+        # The next run still asks for a range.
+        walk(client, week(days[1]))
+        assert api.requests()[3] == (days[1], days[1] + timedelta(days=6))
+
+    def test_a_range_answered_with_the_first_day_only(self, client, contact):
+        """Contact has been seen answering a range with only its first day:
+        the rest is fetched day by day, and from then on every day is."""
+        days = week()
+        api = RangeContact(contact, honoured=False, published=days)
+
+        got = walk(client, days)
+
+        assert got == {d: [point_on(d, 0), point_on(d, 1)] for d in days}
+        assert api.requests() == [(days[0], days[-1])] + [(d, d) for d in days[1:]]
+        assert not client._ranges_honoured
+
+        later = week(date(2026, 6, 1), 3)
+        api.published.update(later)
+        walk(client, later)
+        assert api.requests()[7:] == [(d, d) for d in later]
+
+    def test_a_missing_day_in_the_middle(self, client, contact):
+        """A day with no points before days that have them is fetched on its
+        own; if it is empty on its own too, ranges stay in use."""
+        days = week()
+        api = RangeContact(contact, published=[d for d in days if d != days[2]])
+
+        got = walk(client, days)
+
+        assert got[days[2]] == []
+        assert api.requests() == [(days[0], days[-1]), (days[2], days[2])]
+        assert client._ranges_honoured
+
+    def test_a_failed_range_falls_back_to_one_day_at_a_time(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days)
+        api.fail[(str(days[0]), str(days[-1]))] = 500
+
+        got = walk(client, days)
+
+        assert got == {d: [point_on(d, 0), point_on(d, 1)] for d in days}
+        assert api.requests() == [(days[0], days[-1])] + [(d, d) for d in days]
+        # A failure says nothing about ranges: the next run tries one again.
+        assert client._ranges_honoured
+
+    def test_days_still_fail_one_by_one_after_a_failed_range(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days)
+        api.fail[(str(days[0]), str(days[-1]))] = 500
+        api.fail[(str(days[0]), str(days[0]))] = 500
+
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(days[0], days[-1])
+        assert client.fetch_hourly_usage(days[1], days[-1]) == [
+            point_on(days[1], 0),
+            point_on(days[1], 1),
+        ]
+
+    def test_a_day_the_range_left_out_can_still_fail(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days[:2])
+        api.fail[(str(days[3]), str(days[3]))] = 500
+
+        assert client.fetch_hourly_usage(days[2], days[-1]) == []
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(days[3], days[-1])
+
+    def test_a_refused_password_is_raised(self, client, contact):
+        client.sign_in()
+        contact.mock.post(LOGIN, status_code=401)
+        contact.mock.post(usage_url(2), status_code=401)
+        age(client, TOKEN_JUST_ISSUED + 1)
+        with pytest.raises(InvalidAuth):
+            client.fetch_hourly_usage(D1, D1 + timedelta(days=6))
+
+    def test_ranges_are_at_most_31_days(self, client, contact):
+        days = week(D1, 40)
+        api = RangeContact(contact, published=days)
+
+        walk(client, days)
+
+        assert api.requests() == [
+            (days[0], days[30]),
+            (days[31], days[39]),
+        ]
+
+    @pytest.mark.parametrize("through", [None, D1, D1 - timedelta(days=1)])
+    def test_a_single_day(self, client, contact, through):
+        api = RangeContact(contact, published=[D1])
+        assert client.fetch_hourly_usage(D1, through) == [
+            point_on(D1, 0),
+            point_on(D1, 1),
+        ]
+        assert api.requests() == [(D1, D1)]
+
+    def test_points_outside_the_range_are_dropped(self, client, contact):
+        unreadable = {"date": "garbage", "value": "1"}
+        contact.mock.post(
+            usage_url(2),
+            json=[
+                point_on(D1 - timedelta(days=1)),
+                point_on(D1),
+                unreadable,
+                point_on(D1 + timedelta(days=1)),
+                point_on(D1 + timedelta(days=9)),
+            ],
+        )
+        last = D1 + timedelta(days=1)
+        assert client.fetch_hourly_usage(D1, last) == [point_on(D1), unreadable]
+        assert client.fetch_hourly_usage(last, last) == [point_on(last)]
+
+    def test_kept_days_expire(self, client, contact, monkeypatch):
+        days = week()
+        api = RangeContact(contact, published=days)
+        client.fetch_hourly_usage(days[0], days[-1])
+        now = time.monotonic()
+        monkeypatch.setattr(
+            "custom_components.contact_energy.api.time.monotonic",
+            lambda: now + RANGE_CACHE_SECONDS + 1,
+        )
+
+        client.fetch_hourly_usage(days[1], days[-1])
+
+        assert api.requests() == [(days[0], days[-1]), (days[1], days[-1])]
+
+    def test_asking_for_a_day_again_fetches_it_again(self, client, contact):
+        """A second run soon after the first must see fresh data."""
+        days = week()
+        api = RangeContact(contact, published=days[:5])
+        walk(client, days)
+        api.published.add(days[5])
+
+        got = walk(client, days)
+
+        assert got[days[5]] == [point_on(days[5], 0), point_on(days[5], 1)]
+        assert api.requests()[3] == (days[0], days[-1])
+
+    def test_spaces_a_range_and_the_day_after_it(self, client, contact, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr(
+            "custom_components.contact_energy.api.time.sleep", sleeps.append
+        )
+        monkeypatch.setattr(
+            "custom_components.contact_energy.api.REQUEST_SPACING_SECONDS", 0.2
+        )
+        RangeContact(contact, published=[])
+        client.fetch_hourly_usage(D1, D1 + timedelta(days=6))
+        assert sleeps == [0.2]

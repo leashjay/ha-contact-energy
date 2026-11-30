@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import logging
 import threading
 import time
@@ -40,6 +40,20 @@ TOKEN_JUST_ISSUED = 60
 # Answers to a usage request that may mean the login token is no longer accepted.
 _AUTH_REJECTED = (requests.codes.unauthorized, requests.codes.forbidden)
 
+# Spacing between requests a client makes in one call (a date range, then a
+# day it didn't cover), matching the coordinator's spacing between days.
+REQUEST_SPACING_SECONDS = 0.2
+
+# Most days of hourly usage asked for in one request.
+RANGE_DAYS = 31
+
+# How long days fetched in one range request are kept for the calls that
+# ask for them one by one (seconds). Long enough for the coordinator to walk
+# through the range, short enough that a later run fetches afresh.
+RANGE_CACHE_SECONDS = 600
+
+_DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.%f%z"
+
 
 class ContactEnergyError(Exception):
     """Talking to Contact Energy failed."""
@@ -55,6 +69,22 @@ class InvalidAuth(ContactEnergyError):
 
 class NoAccount(ContactEnergyError):
     """The login has no account with a contract."""
+
+
+@dataclass(slots=True)
+class _RangeFetch:
+    """The days of one range request not yet handed out."""
+
+    first: date
+    last: date
+    fetched_at: float
+    # Days the response had points for; any other day from first to last
+    # wasn't covered and is fetched on its own.
+    days: dict[date, list[dict[str, Any]]]
+    # The range request itself failed, so no day was covered.
+    failed: bool = False
+    # Days already returned: asking for one again starts a new fetch.
+    handed_out: set[date] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +120,12 @@ class ContactEnergyClient:
         self._credentials_refused = False
         self._api_key = API_KEYS[0]
         self._lock = threading.Lock()
+        # Whether Contact answers a date range with every day in it. Some
+        # clients have found it returns only the first day; once that is
+        # seen, this client asks for one day per request.
+        self._ranges_honoured = True
+        self._range: _RangeFetch | None = None
+        self._range_lock = threading.Lock()
 
     @property
     def session(self) -> Session | None:
@@ -118,13 +154,92 @@ class ContactEnergyClient:
                 return self._sign_in_locked()
             return current
 
-    def fetch_hourly_usage(self, day: date) -> list[dict[str, Any]]:
-        """Return the hourly usage points for one day; empty if none are published yet."""
+    def fetch_hourly_usage(
+        self, day: date, through: date | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the hourly usage points for one day; empty if none are published yet.
+
+        With `through` (the last day the caller will ask for), the first call
+        asks Contact for the days from `day` to `through` (at most RANGE_DAYS)
+        in one request and keeps them for the calls for the following days.
+        A day the range didn't cover is requested on its own, so each day
+        succeeds or fails exactly as a one-day request would. If such a day
+        then has points, Contact didn't honour the range, and from then on
+        this client requests one day at a time. Days not yet published (the
+        API runs about two days late) are empty either way, so they don't
+        count against the range.
+        """
+        with self._range_lock:
+            current = self._range
+            if (
+                current is not None
+                and current.first <= day <= current.last
+                and day not in current.handed_out
+                and time.monotonic() - current.fetched_at < RANGE_CACHE_SECONDS
+            ):
+                current.handed_out.add(day)
+                if day in current.days:
+                    return current.days.pop(day)
+                if current.failed:
+                    return self._fetch_day(day)
+                return self._fetch_uncovered_day(day)
+            self._range = None
+            if through is None or through <= day or not self._ranges_honoured:
+                return self._fetch_day(day)
+            last = min(through, day + timedelta(days=RANGE_DAYS - 1))
+            try:
+                session = self.ensure_signed_in()
+                raw = self._fetch_usage(
+                    session,
+                    lambda s: s.electricity_contract,
+                    "hourly",
+                    day.isoformat(),
+                    last.isoformat(),
+                )
+            except InvalidAuth:
+                raise
+            except ContactEnergyError:
+                # Each day is then requested on its own, so the usual
+                # handling of a failing day applies to each.
+                _LOGGER.info(
+                    "Usage request for %s to %s failed; fetching one day at a time",
+                    day,
+                    last,
+                )
+                self._range = _RangeFetch(
+                    day, last, time.monotonic(), {}, failed=True, handed_out={day}
+                )
+                time.sleep(REQUEST_SPACING_SECONDS)
+                return self._fetch_day(day)
+            self._range = _RangeFetch(
+                day,
+                last,
+                time.monotonic(),
+                _split_by_day(raw, day, last),
+                handed_out={day},
+            )
+            if day in self._range.days:
+                return self._range.days.pop(day)
+            time.sleep(REQUEST_SPACING_SECONDS)
+            return self._fetch_uncovered_day(day)
+
+    def _fetch_day(self, day: date) -> list[dict[str, Any]]:
         session = self.ensure_signed_in()
         day_text = day.isoformat()
         return self._fetch_usage(
             session, lambda s: s.electricity_contract, "hourly", day_text, day_text
         )
+
+    def _fetch_uncovered_day(self, day: date) -> list[dict[str, Any]]:
+        """Fetch a day a range request didn't cover, noting if it has points after all."""
+        raw = self._fetch_day(day)
+        if raw and self._ranges_honoured:
+            _LOGGER.info(
+                "Contact Energy left out days with usage when asked for a date "
+                "range; fetching one day per request from now on"
+            )
+            self._ranges_honoured = False
+        return raw
 
     def fetch_gas_usage(self, start: date, end: date) -> list[dict[str, Any]]:
         """Return the monthly gas usage points between two days; empty if none.
@@ -441,3 +556,22 @@ def _pick_contracts(
         others = [c for c in contract_ids if c != hourly]
         return hourly, (others[0] if others else None)
     return contract_ids[0], (contract_ids[1] if len(contract_ids) > 1 else None)
+
+
+def _split_by_day(
+    raw: list[dict[str, Any]], first: date, last: date
+) -> dict[date, list[dict[str, Any]]]:
+    """Group usage points by the day Contact dated them, from first to last.
+
+    Points dated outside those days are dropped. A point whose date can't be
+    read goes with the first day, where reading the points reports it.
+    """
+    days: dict[date, list[dict[str, Any]]] = {}
+    for point in raw:
+        try:
+            day = datetime.strptime(point["date"], _DATE_FORMAT).date()
+        except AttributeError, KeyError, TypeError, ValueError:
+            day = first
+        if first <= day <= last:
+            days.setdefault(day, []).append(point)
+    return days

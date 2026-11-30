@@ -30,6 +30,8 @@ class FakeClient:
         self.gas_requests: list[tuple[date, date]] = []
         self.sign_in_calls = 0
         self.events: list[str] | None = None
+        # The last day each hourly request said it would ask for.
+        self.throughs: list[date | None] = []
 
     def ensure_signed_in(self) -> Session:
         self.sign_in_calls += 1
@@ -37,8 +39,9 @@ class FakeClient:
             raise self.errors["sign_in"]
         return self.session
 
-    def fetch_hourly_usage(self, day: date) -> list[dict]:
+    def fetch_hourly_usage(self, day: date, through: date | None = None) -> list[dict]:
         self.days.append(day)
+        self.throughs.append(through)
         if self.events is not None:
             self.events.append("fetch")
             time.sleep(0.002)
