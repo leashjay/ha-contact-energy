@@ -118,20 +118,10 @@ class TestSetup:
     async def test_keeps_updating_with_every_entity_disabled(
         self, hass, client, freezer
     ):
-        """The coordinator only schedules updates while something listens to
-        it, and the hidden sensors were its only listeners: with both
-        disabled, usage stopped updating."""
+        """With no entity listening (as when all are disabled), updates go on."""
         entry = make_entry(hass, options={"enable_gas": True})
-        registry = er.async_get(hass)
-        for fuel in ("electricity", "gas"):
-            registry.async_get_or_create(
-                "sensor",
-                DOMAIN,
-                f"{entry.entry_id}_{fuel}",
-                config_entry=entry,
-                disabled_by=er.RegistryEntryDisabler.USER,
-            )
-        await setup(hass, entry)
+        with patch("custom_components.contact_energy.PLATFORMS", []):
+            await setup(hass, entry)
         await hass.async_block_till_done(wait_background_tasks=True)
         assert hass.states.async_entity_ids("sensor") == []
         client.days.clear()
