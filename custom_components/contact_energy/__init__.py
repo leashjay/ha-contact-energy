@@ -58,6 +58,10 @@ async def async_setup_entry(
     client = ContactEnergyClient(entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
     coordinator = ContactEnergyCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
+    # The coordinator only schedules updates while something listens to it.
+    # The sensors are placeholders that may be disabled, and usage still has
+    # to keep reaching the statistics, so it always has this listener.
+    entry.async_on_unload(coordinator.async_add_listener(lambda: None))
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_create_background_task(

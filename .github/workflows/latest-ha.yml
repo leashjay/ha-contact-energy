@@ -1,0 +1,49 @@
+name: Latest Home Assistant
+
+# Runs the tests against the newest test harness; CI uses the version pinned
+# in requirements-test.txt.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 1 * * 1" # Mondays
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (latest Home Assistant)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - run: pip install --upgrade pytest-homeassistant-custom-component
+      - name: Check the newest harness was installed
+        # pip falls back to an older harness if the newest needs a newer Python.
+        run: |
+          installed=$(pip show pytest-homeassistant-custom-component | sed -n 's/^Version: //p')
+          latest=$(curl -fsS https://pypi.org/pypi/pytest-homeassistant-custom-component/json | jq -r .info.version)
+          echo "Harness $installed (latest $latest), Home Assistant $(pip show homeassistant | sed -n 's/^Version: //p')"
+          if [ "$installed" != "$latest" ]; then
+            echo "::error::Installed harness $installed is not the latest ($latest); it may need a newer Python."
+            exit 1
+          fi
+      - name: Run the tests, showing warnings as they're logged
+        # Home Assistant logs deprecated usage rather than warning; log_cli shows
+        # the logs of passing tests too. shell: bash sets pipefail for tee.
+        shell: bash
+        run: pytest tests/ --tb=short -o log_cli=true --log-cli-level=WARNING 2>&1 | tee pytest.log
+      - name: Fail on deprecated usage reported by Home Assistant
+        run: |
+          if grep -E "Detected that custom integration 'contact_energy'" pytest.log; then
+            echo "::error::Home Assistant reports deprecated usage by this integration (above); fix it before it stops working."
+            exit 1
+          fi
+          if grep -q "DeprecationWarning" pytest.log; then
+            echo "::warning::The test run has deprecation warnings; see the warnings summary in the previous step."
+          fi

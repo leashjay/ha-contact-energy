@@ -5,6 +5,9 @@ name: Release
 # branch, offered only to people who turn on beta/pre-release versions.
 # The zip is attached while the release is still a draft, then the release is
 # published, so this works with GitHub's immutable releases turned on.
+# Only a commit that passed the required checks is released. The zip gets a
+# build provenance attestation:
+#   gh attestation verify contact_energy.zip -R leashjay/ha-contact-energy
 on:
   push:
     tags: ["v*.*.*"]
@@ -19,9 +22,13 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Includes up to 20 minutes waiting for checks.
+    timeout-minutes: 30
     permissions:
       contents: write # create the release and upload the zip
+      checks: read # see whether the tagged commit passed its checks
+      id-token: write # sign the provenance attestation (Sigstore)
+      attestations: write # store the attestation
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,6 +68,42 @@ jobs:
             exit 1
           fi
 
+      - name: Check the tagged commit passed its checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The checks the "main" ruleset requires. Betas use their pull
+          # request's runs.
+          required="Lint Tests Hassfest HACS"
+          for _ in $(seq 1 40); do
+            waiting="" failed=""
+            for name in $required; do
+              # An API error counts as still waiting.
+              result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$name&filter=latest" \
+                --jq 'if .total_count == 0 then "missing"
+                      else (.check_runs | sort_by(.started_at // "9999") | last
+                            | if .status != "completed" then "running" else .conclusion end)
+                      end') || result="api-error"
+              case "$result" in
+                success) ;;
+                missing|running|api-error) waiting="$waiting $name" ;;
+                *) failed="$failed $name ($result)" ;;
+              esac
+            done
+            if [ -n "$failed" ]; then
+              echo "::error::Checks didn't pass on the tagged commit:$failed. Fix them, then tag a commit that passes."
+              exit 1
+            fi
+            if [ -z "$waiting" ]; then
+              echo "All required checks passed: $required"
+              exit 0
+            fi
+            echo "Waiting for:$waiting"
+            sleep 30
+          done
+          echo "::error::Checks still not finished after 20 minutes:$waiting. Re-run this workflow once they have. A beta's checks come from its pull request, so open one for the branch first."
+          exit 1
+
       - name: Set the version number in the manifest
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -70,6 +113,11 @@ jobs:
         run: |
           cd custom_components/contact_energy
           zip contact_energy.zip -r ./
+
+      - name: Record build provenance for the zip
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: custom_components/contact_energy/contact_energy.zip
 
       - name: Create the release as a draft with the zip, then publish it
         env:

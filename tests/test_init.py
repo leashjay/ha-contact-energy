@@ -23,7 +23,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.service import async_get_all_descriptions
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.contact_energy import async_migrate_entry
 from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
@@ -31,6 +34,7 @@ from custom_components.contact_energy.const import (
     DOMAIN,
     MAX_USAGE_DAYS,
     RECENT_DAYS,
+    UPDATE_INTERVAL,
 )
 from custom_components.contact_energy.coordinator import ContactEnergyCoordinator
 
@@ -111,6 +115,59 @@ class TestSetup:
         # async_update_reload_and_abort (an error from 2026.12).
         assert entry.update_listeners == []
 
+    async def test_keeps_updating_with_every_entity_disabled(
+        self, hass, client, freezer
+    ):
+        """The coordinator only schedules updates while something listens to
+        it, and the hidden sensors were its only listeners: with both
+        disabled, usage stopped updating."""
+        entry = make_entry(hass, options={"enable_gas": True})
+        registry = er.async_get(hass)
+        for fuel in ("electricity", "gas"):
+            registry.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{entry.entry_id}_{fuel}",
+                config_entry=entry,
+                disabled_by=er.RegistryEntryDisabler.USER,
+            )
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.async_entity_ids("sensor") == []
+        client.days.clear()
+
+        freezer.tick(UPDATE_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert client.days
+
+    async def test_disabling_the_integration_stops_all_updates(
+        self, hass, client, freezer
+    ):
+        """Disabling the integration, not its sensors, is how a user stops it:
+        the entry unloads, the listener goes with it, and Contact isn't
+        contacted again."""
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        coordinator = entry.runtime_data
+        sign_ins = client.sign_in_calls
+
+        assert await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        client.days.clear()
+        freezer.tick(UPDATE_INTERVAL * 4)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        assert not coordinator._listeners
+        assert client.days == []
+        assert client.sign_in_calls == sign_ins
+
     async def test_electricity_sensor(self, hass):
         entry = make_entry(hass)
         await setup(hass, entry)
@@ -159,15 +216,43 @@ class TestSetup:
         assert state.attributes["friendly_name"] == "Contact Energy Gas Usage"
         assert state.attributes["icon"] == "mdi:meter-gas"
 
-    @pytest.mark.parametrize("error", [CannotConnect(), NoAccount()])
-    async def test_outage_at_setup_retries_later(self, hass, client, error):
-        client.errors["sign_in"] = error
+    async def test_outage_at_setup_retries_later(self, hass, client):
+        client.errors["sign_in"] = CannotConnect()
         entry = make_entry(hass)
 
         assert not await setup(hass, entry)
 
         assert entry.state is ConfigEntryState.SETUP_RETRY
         assert not hass.states.async_entity_ids("sensor")
+
+    async def test_no_account_at_setup_is_an_error_not_retried(self, hass, client):
+        client.errors["sign_in"] = NoAccount()
+        entry = make_entry(hass)
+
+        assert not await setup(hass, entry)
+
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+        assert not hass.states.async_entity_ids("sensor")
+
+    async def test_no_account_later_keeps_the_regular_updates(
+        self, hass, client, freezer
+    ):
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        client.errors["sign_in"] = NoAccount()
+
+        freezer.tick(UPDATE_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert not entry.runtime_data.last_update_success
+
+        del client.errors["sign_in"]
+        freezer.tick(UPDATE_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert entry.runtime_data.last_update_success
+        assert entry.state is ConfigEntryState.LOADED
 
     async def test_refused_password_at_setup_asks_to_sign_in_again(self, hass, client):
         client.errors["sign_in"] = InvalidAuth()
@@ -188,6 +273,24 @@ class TestSetup:
         await entry.runtime_data.async_refresh()
 
         assert hass.states.get("sensor.contact_energy_usage").state == STATE_UNAVAILABLE
+
+    async def test_gas_sensor_is_unavailable_while_gas_fails(self, hass, client):
+        entry = make_entry(hass, options={"enable_gas": True})
+        await setup(hass, entry)
+        gas, electricity = (
+            "sensor.contact_energy_gas_usage",
+            "sensor.contact_energy_usage",
+        )
+        assert hass.states.get(gas).state == "0"
+
+        client.errors["gas"] = CannotConnect()
+        await entry.runtime_data.async_refresh()
+        assert hass.states.get(gas).state == STATE_UNAVAILABLE
+        assert hass.states.get(electricity).state == "0"
+
+        del client.errors["gas"]
+        await entry.runtime_data.async_refresh()
+        assert hass.states.get(gas).state == "0"
 
     async def test_unload(self, hass):
         entry = make_entry(hass)

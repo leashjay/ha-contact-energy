@@ -20,6 +20,8 @@ Everyone who installs this integration runs it with their Contact Energy passwor
 - **Logs and errors:** the integration logs status codes, dates and error types only. It never logs the email address, password, token, session, account or contract numbers, or Contact's responses, at any log level. The config entry's title is "Contact Energy", not the email address, so Home Assistant's own setup messages don't include it either.
 - **Personal data:** from Contact's customer details the integration keeps only the account and contract numbers it needs to request usage. It never requests, stores or logs the premise address or other account details. Tests check this.
 - **What's shipped:** the release zip contains only the integration. It has no third-party Python dependencies (`requests` comes with Home Assistant).
+- **Checking a release:** releases are only built from commits that passed CI, and each zip has a signed build provenance attestation. To check a downloaded `contact_energy.zip` was built by this repository's release workflow, run `gh attestation verify contact_energy.zip -R leashjay/ha-contact-energy`.
+- **Debug logging:** the integration's own debug logs follow the rules above. If you also turn on debug logging for `urllib3` or `requests` yourself, those libraries log request URLs, which include the account and contract numbers, so don't share such logs publicly.
 - **API key:** `API_KEYS` in `api.py` are the keys Contact's own website sends with every request (the `x-api-key` in its JavaScript). They identify the web app, not a user, and aren't secrets.
 
 ## For contributors
