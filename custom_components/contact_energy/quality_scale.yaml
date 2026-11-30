@@ -40,10 +40,8 @@ rules:
   test-coverage: done
 
   # Gold
-  devices:
-    status: todo
-    comment: No device yet; one service device per entry is planned.
-  diagnostics: todo
+  devices: done
+  diagnostics: done
   discovery:
     status: exempt
     comment: A Contact Energy account in the cloud; there is nothing on the network to discover.
@@ -51,7 +49,7 @@ rules:
     status: exempt
     comment: A Contact Energy account in the cloud; there is nothing on the network to discover.
   docs-data-update: done
-  docs-examples: todo
+  docs-examples: done
   docs-known-limitations: done
   docs-supported-devices:
     status: exempt
@@ -61,22 +59,22 @@ rules:
   docs-use-cases: done
   dynamic-devices:
     status: exempt
-    comment: One Contact Energy account per entry; no devices are added later.
-  entity-category: todo
-  entity-device-class: todo
-  entity-disabled-by-default:
-    status: exempt
     comment: >-
-      The only entities are hidden placeholders (usage goes to long-term
-      statistics), and updates continue with them disabled.
-  entity-translations: todo
-  exception-translations: todo
-  icon-translations: todo
-  reconfiguration-flow: todo
+      The only device is the entry's Contact Energy service device, created
+      with the entry; no devices are added later.
+  entity-category: done
+  entity-device-class: done
+  entity-disabled-by-default: done
+  entity-translations: done
+  exception-translations: done
+  icon-translations: done
+  reconfiguration-flow: done
   repair-issues: done
   stale-devices:
     status: exempt
-    comment: One Contact Energy account per entry; there are no devices to go stale.
+    comment: >-
+      The only device is the entry's Contact Energy service device, which is
+      removed with the entry; it can't go stale.
 
   # Platinum
   async-dependency:

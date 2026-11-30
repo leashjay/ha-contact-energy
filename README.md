@@ -18,9 +18,9 @@
 > [!IMPORTANT]
 > **Unofficial.** This integration isn't made, endorsed or supported by Contact Energy. It reads your usage from the web service the Contact Energy website uses, signed in with your own login, so Contact Energy could change that service and break this at any time. See [Your login](#your-login) for how your email and password are handled. "Contact Energy" is a trademark of Contact Energy Limited; the icon here is our own, not their logo.
 
-Meets the Silver rules of Home Assistant's [Integration Quality Scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/) (self-assessed, see [`quality_scale.yaml`](custom_components/contact_energy/quality_scale.yaml)).
+Meets the Gold rules of Home Assistant's [Integration Quality Scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/) (self-assessed, see [`quality_scale.yaml`](custom_components/contact_energy/quality_scale.yaml)).
 
-**Contents:** [Features](#features) · [Install](#installation) · [Set up](#setup) · [Your login](#your-login) · [Energy Dashboard](#energy-dashboard) · [How it works](#how-it-works) · [Upgrading](#upgrading) · [Remove](#remove) · [Troubleshooting](#troubleshooting) · [Support](#support) · [Credits](#credits)
+**Contents:** [Features](#features) · [Install](#installation) · [Set up](#setup) · [Your login](#your-login) · [Energy Dashboard](#energy-dashboard) · [Examples](#examples) · [How it works](#how-it-works) · [Upgrading](#upgrading) · [Remove](#remove) · [Troubleshooting](#troubleshooting) · [Support](#support) · [Credits](#credits)
 
 ---
 
@@ -83,11 +83,14 @@ Click **Add integration** above, or go to **Settings → Devices & services → 
 
 Only one Contact Energy login can be set up. Everything except the login can be changed later under **Settings → Devices & services → Contact Energy → Configure**. Raising the days of history loads the extra days in the background.
 
+To change the email address or password, use **⋮ → Reconfigure** on the same page. The new login must be for the same Contact Energy account; to switch accounts, remove the integration and set it up again.
+
 ## Your login
 
 - **Where it's stored:** your email address and password are saved in Home Assistant's configuration storage (`/config/.storage`), in plain text, like every other integration's login. Anyone who can read your Home Assistant files or an unencrypted backup can read them, so keep backups encrypted (Home Assistant's default).
 - **Where it's sent:** only to Contact Energy's API (`api.contact-digital-prod.net`), over HTTPS, to sign in.
 - **What's never kept:** the integration doesn't log your email address, password, sign-in token or Contact's responses, and it doesn't fetch or store your address or other account details. From your account it keeps only the account and contract numbers it needs to ask for usage.
+- **If you change your Contact email address:** enter the new one under **⋮ → Reconfigure** (see [Setup](#setup)).
 - **If you change your Contact password:** the next update is refused, the integration stops using the old password (so it can't lock your Contact account), and Home Assistant shows a notice asking you to sign in again. Enter your new password there; your history is kept.
 
 More detail, and how to report a security problem, is in [SECURITY.md](SECURITY.md).
@@ -125,6 +128,38 @@ When your gas price changes, record it with the date it applies from: **Configur
 
 </details>
 
+## Examples
+
+Daily electricity use for the last 30 days, as a card (**Edit dashboard → Add card → Manual**):
+
+```yaml
+type: statistics-graph
+title: Daily electricity
+entities:
+  - contact_energy:energy_consumption
+stat_types:
+  - change
+period: day
+chart_type: bar
+days_to_show: 30
+```
+
+How much of it was at Special Rates (off-peak or free). Show it on a card like this rather than in the Energy Dashboard, where it would double-count:
+
+```yaml
+type: statistics-graph
+title: Special Rates
+entities:
+  - contact_energy:free_energy_consumption
+stat_types:
+  - change
+period: day
+chart_type: bar
+days_to_show: 30
+```
+
+The last two days stay empty until Contact publishes them. `period: day` groups hours into days in Home Assistant's time zone, not New Zealand days.
+
 ## How it works
 
 - **Every 6 hours** the integration re-reads the **last 7 days**, because Contact's newest days are still being finalised. Gas, which Contact reports by month, is re-read for the last 24 months at the same time.
@@ -132,7 +167,7 @@ When your gas price changes, record it with the date it applies from: **Configur
 - **Missed days:** if a day can't be fetched, the update stops there and tries that day and the ones after it again at the next update. Nothing is skipped, so a day Contact can't supply holds up the days after it until it can (a repair under **Settings → Repairs** names the day). Days missed while Contact couldn't be reached, or while Home Assistant was off, are fetched in the background (up to 31 days per update), as far back as your days of history, so your totals don't get gaps. If Contact is unreachable, an update gives up after three failed requests.
 - **Days are New Zealand days,** whatever time zone Home Assistant uses, because that's how Contact reports them.
 - **Signing in:** Contact's sign-in expires after a few hours, so the integration signs in again once its sign-in is 30 minutes old, and once more if Contact returns a server error. If Contact can't be reached when Home Assistant starts, Home Assistant retries setup later. If Contact answers but the login has no account with a contract, setup stops with an error rather than retrying.
-- **Where the numbers go:** into Home Assistant's **long-term statistics**, not into sensors. The **Contact Energy Usage** and **Contact Energy Gas Usage** entities are hidden and always read `0`: they only exist so the integration has entities. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**. Disabling these entities doesn't stop updates; to stop the integration, disable or remove it (see [Remove](#remove)).
+- **Where the numbers go:** into Home Assistant's **long-term statistics**, not into sensors. The **Contact Energy Usage** and **Contact Energy Gas usage** entities are hidden diagnostic entities on a **Contact Energy** service device, and always read `0`: they only exist so the integration has entities. New installs add them disabled; you can enable them on the device page, but updates don't depend on them. The gas one is removed when gas tracking is turned off. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**. Disabling these entities doesn't stop updates; to stop the integration, disable or remove it (see [Remove](#remove)).
 - Each update carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative. It rewrites every hour it re-reads, including hours with no usage, so no out-of-date total is left behind. If Contact returns nothing at all for a day, that day keeps the usage already recorded for it rather than being wiped, and so do the hours Contact hasn't published yet.
 - **Problems** that hold up loading history, such as a day Contact can't supply, show under **Settings → Repairs** until they clear.
 - **Logging:** if Contact becomes unavailable, the log says so once, and once more when it's back, rather than at every update. For the details of each request (status codes, dates and error types; never your login, account numbers or usage), turn on **Settings → Devices & services → Contact Energy → ⋮ → Enable debug logging**, and turn it off again afterwards.
@@ -197,12 +232,14 @@ Older versions also had a "Contact Energy Usage" sensor with a `total` state cla
 
 | Symptom | Cause and fix |
 | --- | --- |
-| The **Contact Energy Usage** entity shows `0` or is hidden | Expected: the data is in statistics, not in the entity. See [How it works](#how-it-works) |
+| The **Contact Energy Usage** entity shows `0`, or is hidden or disabled | Expected: the data is in statistics, not in the entity. See [How it works](#how-it-works) |
 | No data for today or yesterday | Contact Energy publishes about 2 days late |
 | "Invalid email address or password." | Check you can sign in at myaccount.contact.co.nz with the same details |
 | "Contact Energy couldn't be reached or is having problems. Try again later." | Contact's API is down or answered unexpectedly. Try again later; if it keeps happening, open an issue |
 | "Signed in, but no Contact Energy account with a contract was found on this login." | The login has no account with a contract, for example a closed account. Setup stops rather than retrying: once the account is sorted, select **⋮ → Reload** on the integration |
-| "Contact Energy is already set up. Only one Contact Energy login is supported." | Remove the existing entry first to switch logins |
+| "Contact Energy is already set up. Only one Contact Energy login is supported." | To change the email address or password, use **⋮ → Reconfigure**. To switch to another Contact account, remove the existing entry first |
+| "Contact Energy hasn't signed in since it was updated, so it can't check the new login is for the same account." | Reconfigure needs one successful update first. Sign in again if asked, or wait for the integration to load, then try again |
+| "That login is for a different Contact Energy account." | Reconfigure only changes the login for the same account. Remove the integration and set it up again to switch accounts |
 | A notice asks you to sign in to Contact Energy again | Contact refused the saved password, usually because it changed. Enter the current password; history is kept |
 | Log shows "Failed to fetch … usage … HTTP 502" on every update and no new data (2.1.2 or earlier) | Those versions never signed in again after Contact's sign-in expired. Update |
 | Gas shows no data | Turn on **Track gas usage** in **Configure**. See the gas limitation below if it's still empty |
@@ -210,6 +247,7 @@ Older versions also had a "Contact Energy Usage" sensor with a `total` state cla
 | Negative bars, or missing days, in the Energy Dashboard | Usually history written by an older version. Run [Rebuild history](#rebuild-history) with enough days to reach the oldest one |
 | A repair says "Contact Energy usage for *a date* can't be loaded" | Contact didn't supply that day, so the days after it are waiting (nothing is skipped). It's tried again at the next update or restart, and the repair goes once the day loads. If it stays for a few days, check that day on Contact's website and open an issue |
 | You need more detail about a problem | Turn on debug logging (see [How it works](#how-it-works)), wait for the next update or reload the integration, then download the log from the same menu when you turn it off. Check it for anything personal before sharing it |
+| You're asked for diagnostics | **Settings → Devices & services → Contact Energy → ⋮ → Download diagnostics**. It has your options and how updates are going (whether the last one worked and the type of error, the day holding up history, the last day with usage). Your email address and password are redacted, and it never includes your sign-in token, account or contract numbers, or Contact's responses |
 | "Contact Energy is already loading or rebuilding usage history" | History is still loading or a rebuild is running. Wait for its notification to say it's finished, then try again |
 
 ### Known limitations

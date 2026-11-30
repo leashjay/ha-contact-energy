@@ -1,4 +1,14 @@
 {
+    "entity": {
+        "sensor": {
+            "usage": {
+                "default": "mdi:meter-electric"
+            },
+            "gas_usage": {
+                "default": "mdi:meter-gas"
+            }
+        }
+    },
     "services": {
         "rebuild_history": {
             "service": "mdi:database-refresh"
