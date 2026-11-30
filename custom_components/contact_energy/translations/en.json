@@ -45,10 +45,12 @@
             },
             "settings": {
                 "title": "Settings",
-                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days.",
+                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days. Peak and off-peak rates replace the rates read from your bill for the rate and current price sensors; leave them empty to use the bill's.",
                 "data": {
                     "usage_days": "Days of usage history",
-                    "enable_gas": "Track gas usage"
+                    "enable_gas": "Track gas usage",
+                    "peak_rate": "Peak rate per kWh ($)",
+                    "offpeak_rate": "Off-peak rate per kWh ($)"
                 }
             },
             "add_gas_price": {
@@ -65,6 +67,58 @@
                 "data": {
                     "from": "Price change"
                 }
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "peak_rate": {
+                "name": "Peak rate",
+                "state_attributes": {
+                    "source": {
+                        "name": "Source",
+                        "state": {
+                            "bill": "Bill",
+                            "override": "Override"
+                        }
+                    }
+                }
+            },
+            "offpeak_rate": {
+                "name": "Off-peak rate",
+                "state_attributes": {
+                    "source": {
+                        "name": "Source",
+                        "state": {
+                            "bill": "Bill",
+                            "override": "Override"
+                        }
+                    }
+                }
+            },
+            "current_price": {
+                "name": "Current price",
+                "state_attributes": {
+                    "period": {
+                        "name": "Period",
+                        "state": {
+                            "peak": "Peak",
+                            "off_peak": "Off-peak"
+                        }
+                    }
+                }
+            },
+            "daily_charge": {
+                "name": "Daily charge"
+            },
+            "next_bill_date": {
+                "name": "Next bill date"
+            },
+            "next_bill_amount": {
+                "name": "Next bill amount"
+            },
+            "history_stored": {
+                "name": "History stored"
             }
         }
     }

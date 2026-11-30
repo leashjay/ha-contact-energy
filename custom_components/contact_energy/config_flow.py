@@ -19,6 +19,9 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     DateSelector,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -32,6 +35,8 @@ from .const import (
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
     CONF_GAS_PRICES,
+    CONF_OFFPEAK_RATE,
+    CONF_PEAK_RATE,
     CONF_USAGE_DAYS,
     DEFAULT_USAGE_DAYS,
     DOMAIN,
@@ -59,6 +64,13 @@ _GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), _finite, vol.Range(min=0))
 _GAS_PRICE_CHANGE_VALIDATOR = vol.All(
     vol.Coerce(float), _finite, vol.Range(min=0, min_included=False)
 )
+
+_RATE_SELECTOR = NumberSelector(
+    NumberSelectorConfig(
+        min=0, step="any", mode=NumberSelectorMode.BOX, unit_of_measurement="$/kWh"
+    )
+)
+_RATE_OVERRIDES = (CONF_PEAK_RATE, CONF_OFFPEAK_RATE)
 
 CONF_PRICE = "price"
 CONF_FROM = "from"
@@ -220,7 +232,13 @@ class ContactEnergyOptionsFlow(OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         """Manage usage-history and gas-tracking options."""
         if user_input is not None:
-            return self._save(user_input)
+            # A rate left empty isn't submitted: it goes back to the bill's.
+            kept = {
+                k: v
+                for k, v in self.config_entry.options.items()
+                if k not in _RATE_OVERRIDES
+            }
+            return self.async_create_entry(data={**kept, **user_input})
 
         entry = self.config_entry
         current_usage_days = entry.options.get(
@@ -235,6 +253,12 @@ class ContactEnergyOptionsFlow(OptionsFlowWithReload):
                     CONF_USAGE_DAYS, default=current_usage_days
                 ): _USAGE_DAYS_VALIDATOR,
                 vol.Optional(CONF_ENABLE_GAS, default=current_enable_gas): bool,
+                **{
+                    vol.Optional(
+                        key, description={"suggested_value": entry.options.get(key)}
+                    ): _RATE_SELECTOR
+                    for key in _RATE_OVERRIDES
+                },
             }
         )
         return self.async_show_form(step_id="settings", data_schema=options_schema)
