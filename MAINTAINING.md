@@ -42,6 +42,18 @@ If you push a wrong tag (a typo, or a commit that isn't on `main`, which the wor
 
 Don't create the release in the GitHub UI or with `gh release create` first: once a release is published (and immutable releases are on), the zip can't be added to it, and the workflow stops with an error.
 
+## Betas (early access)
+
+A beta lets people try a change from an open pull request before it's released to everyone. Anyone who turns on beta versions for Contact Energy (**Pre-release** in the Marketplace, **Show beta versions** in HACS) is offered it; everyone else stays on the latest release.
+
+```bash
+git fetch origin && git switch <pr-branch> && git pull
+git tag v2.3.0b1
+git push origin v2.3.0b1
+```
+
+Use the version the change will be released as, with `b1`, `b2`, … for each new beta. The workflow builds it from the branch and publishes it as a pre-release, never as the latest release. Ask people trying a beta to back up Home Assistant first: going back to the latest release means turning beta versions off and reinstalling, and a beta that changes how settings are stored may need the backup restored or settings re-entered afterwards.
+
 Use a patch version (2.2.1) for fixes, a minor version (2.3.0) for new features or behaviour changes, and a major version for changes that need users to do something.
 
 ## Repository settings
