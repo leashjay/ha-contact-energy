@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Generator
+from dataclasses import replace
 from datetime import date, timedelta
 import json
 import logging
@@ -18,10 +19,14 @@ from homeassistant.config_entries import (
     ConfigEntryDisabler,
     ConfigEntryState,
 )
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import STATE_UNAVAILABLE, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+)
 from homeassistant.helpers.service import async_get_all_descriptions
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -36,7 +41,10 @@ from custom_components.contact_energy.const import (
     RECENT_DAYS,
     UPDATE_INTERVAL,
 )
-from custom_components.contact_energy.coordinator import ContactEnergyCoordinator
+from custom_components.contact_energy.coordinator import (
+    ContactEnergyCoordinator,
+    account_hash,
+)
 
 from .common import FakeClient
 from .conftest import HA_FIXTURES
@@ -86,6 +94,22 @@ def make_entry(
     return entry
 
 
+def enabled_sensors(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Register both sensors enabled, as an install from before 2.3 has them."""
+    registry = er.async_get(hass)
+    for fuel, object_id in (
+        ("electricity", "contact_energy_usage"),
+        ("gas", "contact_energy_gas_usage"),
+    ):
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{entry.entry_id}_{fuel}",
+            config_entry=entry,
+            suggested_object_id=object_id,
+        )
+
+
 async def setup(hass: HomeAssistant, entry: MockConfigEntry) -> bool:
     result = await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -114,6 +138,35 @@ class TestSetup:
         # well would trip Home Assistant's check in
         # async_update_reload_and_abort (an error from 2026.12).
         assert entry.update_listeners == []
+
+    async def test_saves_a_hash_of_the_account_after_signing_in(
+        self, hass, client, use_fake_client, freezer
+    ):
+        client.session = replace(client.session, account_id="ACCOUNT-778899")
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        saved = entry.data["account_hash"]
+        assert saved == account_hash(entry.entry_id, "ACCOUNT-778899")
+        assert "778899" not in saved
+        # Saving it didn't reload the entry.
+        assert entry.state is ConfigEntryState.LOADED
+        assert len(use_fake_client) == 1
+
+        client.session = replace(client.session, account_id="ACCOUNT-2")
+        freezer.tick(UPDATE_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert entry.data["account_hash"] == saved
+
+    async def test_no_hash_is_saved_when_signing_in_fails(self, hass, client):
+        client.errors["sign_in"] = CannotConnect()
+        entry = make_entry(hass)
+
+        assert not await setup(hass, entry)
+
+        assert "account_hash" not in entry.data
 
     async def test_keeps_updating_with_every_entity_disabled(
         self, hass, client, freezer
@@ -168,28 +221,59 @@ class TestSetup:
         assert client.days == []
         assert client.sign_in_calls == sign_ins
 
-    async def test_electricity_sensor(self, hass):
-        entry = make_entry(hass)
+    async def test_a_new_install_registers_the_sensors_hidden_and_disabled(self, hass):
+        entry = make_entry(hass, options={"enable_gas": True})
         await setup(hass, entry)
 
         registry = er.async_get(hass)
-        entity_id = registry.async_get_entity_id(
-            "sensor", DOMAIN, f"{entry.entry_id}_electricity"
-        )
-        assert entity_id == "sensor.contact_energy_usage"
-        reg_entry = registry.async_get(entity_id)
-        assert reg_entry.hidden_by is er.RegistryEntryHider.INTEGRATION
-        assert reg_entry.config_entry_id == entry.entry_id
+        for fuel, entity_id, key in (
+            ("electricity", "sensor.contact_energy_usage", "usage"),
+            ("gas", "sensor.contact_energy_gas_usage", "gas_usage"),
+        ):
+            assert (
+                registry.async_get_entity_id(
+                    "sensor", DOMAIN, f"{entry.entry_id}_{fuel}"
+                )
+                == entity_id
+            )
+            reg_entry = registry.async_get(entity_id)
+            assert reg_entry.config_entry_id == entry.entry_id
+            assert reg_entry.hidden_by is er.RegistryEntryHider.INTEGRATION
+            assert reg_entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+            assert reg_entry.translation_key == key
+            assert reg_entry.entity_category is EntityCategory.DIAGNOSTIC
+        assert hass.states.async_entity_ids("sensor") == []
 
+    async def test_electricity_sensor(self, hass):
+        entry = make_entry(hass)
+        enabled_sensors(hass, entry)
+        await setup(hass, entry)
+
+        entity_id = "sensor.contact_energy_usage"
+        assert er.async_get(hass).async_get(entity_id).disabled_by is None
         state = hass.states.get(entity_id)
         assert state.state == "0"
         assert state.attributes["friendly_name"] == "Contact Energy Usage"
         assert state.attributes["unit_of_measurement"] == "kWh"
-        assert state.attributes["icon"] == "mdi:meter-electric"
+        assert state.attributes["device_class"] == "energy"
         # Its state is always 0, so it must not be offered as an Energy
         # dashboard source.
-        assert "device_class" not in state.attributes
         assert "state_class" not in state.attributes
+
+    async def test_one_service_device_per_entry(self, hass):
+        entry = make_entry(hass, options={"enable_gas": True})
+        await setup(hass, entry)
+
+        (device,) = dr.async_entries_for_config_entry(
+            dr.async_get(hass), entry.entry_id
+        )
+        assert device.identifiers == {(DOMAIN, entry.entry_id)}
+        assert device.name == "Contact Energy"
+        assert device.manufacturer == "Contact Energy"
+        assert device.entry_type is dr.DeviceEntryType.SERVICE
+        entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        assert len(entities) == 2
+        assert {e.device_id for e in entities} == {device.id}
 
     async def test_gas_sensor_only_when_gas_is_enabled(self, hass):
         entry = make_entry(hass)
@@ -202,19 +286,29 @@ class TestSetup:
 
     async def test_gas_sensor(self, hass):
         entry = make_entry(hass, options={"enable_gas": True})
+        enabled_sensors(hass, entry)
         await setup(hass, entry)
 
+        state = hass.states.get("sensor.contact_energy_gas_usage")
+        assert state.state == "0"
+        assert state.attributes["friendly_name"] == "Contact Energy Gas usage"
+        assert state.attributes["device_class"] == "energy"
+        assert "state_class" not in state.attributes
+
+    async def test_turning_gas_off_removes_the_gas_sensor(self, hass):
+        entry = make_entry(hass, options={"enable_gas": True})
+        await setup(hass, entry)
         registry = er.async_get(hass)
-        entity_id = registry.async_get_entity_id(
-            "sensor", DOMAIN, f"{entry.entry_id}_gas"
-        )
-        assert entity_id == "sensor.contact_energy_gas_usage"
-        assert (
-            registry.async_get(entity_id).hidden_by is er.RegistryEntryHider.INTEGRATION
-        )
-        state = hass.states.get(entity_id)
-        assert state.attributes["friendly_name"] == "Contact Energy Gas Usage"
-        assert state.attributes["icon"] == "mdi:meter-gas"
+        assert registry.async_get("sensor.contact_energy_gas_usage")
+
+        hass.config_entries.async_update_entry(entry, options={"enable_gas": False})
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert entry.state is ConfigEntryState.LOADED
+        assert registry.async_get("sensor.contact_energy_gas_usage") is None
+        assert hass.states.get("sensor.contact_energy_gas_usage") is None
+        assert registry.async_get("sensor.contact_energy_usage")
 
     async def test_outage_at_setup_retries_later(self, hass, client):
         client.errors["sign_in"] = CannotConnect()
@@ -224,6 +318,10 @@ class TestSetup:
 
         assert entry.state is ConfigEntryState.SETUP_RETRY
         assert not hass.states.async_entity_ids("sensor")
+        assert entry.reason == (
+            "Contact Energy couldn't be reached or gave an unusable answer"
+        )
+        assert entry.error_reason_translation_key == "cannot_connect"
 
     async def test_no_account_at_setup_is_an_error_not_retried(self, hass, client):
         client.errors["sign_in"] = NoAccount()
@@ -233,6 +331,10 @@ class TestSetup:
 
         assert entry.state is ConfigEntryState.SETUP_ERROR
         assert not hass.states.async_entity_ids("sensor")
+        assert entry.reason == (
+            "No Contact Energy account with a contract was found on this login"
+        )
+        assert entry.error_reason_translation_key == "no_account"
 
     async def test_no_account_later_keeps_the_regular_updates(
         self, hass, client, freezer
@@ -261,21 +363,28 @@ class TestSetup:
         assert not await setup(hass, entry)
 
         assert entry.state is ConfigEntryState.SETUP_ERROR
+        assert entry.reason == "Contact Energy refused the email address or password"
+        assert entry.error_reason_translation_key == "invalid_auth"
         flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
         assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
         assert flows[0]["context"]["entry_id"] == entry.entry_id
 
     async def test_sensors_become_unavailable_when_a_refresh_fails(self, hass, client):
         entry = make_entry(hass)
+        enabled_sensors(hass, entry)
         await setup(hass, entry)
 
         client.errors["sign_in"] = CannotConnect()
         await entry.runtime_data.async_refresh()
 
         assert hass.states.get("sensor.contact_energy_usage").state == STATE_UNAVAILABLE
+        assert str(entry.runtime_data.last_exception) == (
+            "Contact Energy couldn't be reached or gave an unusable answer"
+        )
 
     async def test_gas_sensor_is_unavailable_while_gas_fails(self, hass, client):
         entry = make_entry(hass, options={"enable_gas": True})
+        enabled_sensors(hass, entry)
         await setup(hass, entry)
         gas, electricity = (
             "sensor.contact_energy_gas_usage",
@@ -671,12 +780,28 @@ def test_action_errors_and_issues_are_translated():
     strings = json.loads((folder / "strings.json").read_text(encoding="utf-8"))
     english = json.loads((folder / "translations/en.json").read_text(encoding="utf-8"))
     actions = yaml.safe_load((folder / "services.yaml").read_text(encoding="utf-8"))
+    icons = json.loads((folder / "icons.json").read_text(encoding="utf-8"))
 
     assert english == strings
     assert set(strings["services"]) == set(actions)
     for name, action in actions.items():
         assert set(strings["services"][name]["fields"]) == set(action["fields"])
-    assert set(strings["exceptions"]) == {"not_loaded", "already_running"}
+    assert set(icons["services"]) == set(actions)
+    assert strings["entity"]["sensor"] == {
+        "usage": {"name": "Usage"},
+        "gas_usage": {"name": "Gas usage"},
+    }
+    assert icons["entity"]["sensor"] == {
+        "usage": {"default": "mdi:meter-electric"},
+        "gas_usage": {"default": "mdi:meter-gas"},
+    }
+    assert set(strings["exceptions"]) == {
+        "not_loaded",
+        "already_running",
+        "invalid_auth",
+        "cannot_connect",
+        "no_account",
+    }
     assert set(strings["issues"]) == {"stuck_day"}
     # The date is the only placeholder: no login or account details.
     for text in strings["issues"]["stuck_day"].values():

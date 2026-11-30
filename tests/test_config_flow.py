@@ -1,6 +1,7 @@
-"""Tests for the setup, reauth and options flows."""
+"""Tests for the setup, reauth, reconfigure and options flows."""
 
 from collections.abc import Generator
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,9 +11,15 @@ from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.helpers.selector import TextSelector
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
+from custom_components.contact_energy.api import (
+    CannotConnect,
+    InvalidAuth,
+    NoAccount,
+    Session,
+)
 from custom_components.contact_energy.config_flow import ContactEnergyConfigFlow
 from custom_components.contact_energy.const import DOMAIN
+from custom_components.contact_energy.coordinator import account_hash
 
 from .conftest import HA_FIXTURES
 
@@ -290,6 +297,230 @@ class TestReauth:
         assert result["reason"] == "reauth_successful"
         assert entry.state is ConfigEntryState.LOADED
         assert setup_client.call_args.args == ("User@Example.com", "new")
+
+
+# ---------------------------------------------------------------------------
+# Changing the login
+# ---------------------------------------------------------------------------
+
+NEW_LOGIN = {"email": "New@Example.com", "password": "new-secret-pw"}
+
+
+def session(account_id: str) -> Session:
+    return Session(
+        token="tok",
+        issued_at=0.0,
+        session="sess",
+        account_id=account_id,
+        electricity_contract="10",
+        gas_contract=None,
+    )
+
+
+def save_account(hass: HomeAssistant, entry: MockConfigEntry, account_id: str):
+    """Store the account hash, as a successful update does."""
+    hass.config_entries.async_update_entry(
+        entry,
+        data={**entry.data, "account_hash": account_hash(entry.entry_id, account_id)},
+    )
+
+
+@pytest.fixture
+def no_unload() -> Generator[None]:
+    with patch(
+        "custom_components.contact_energy.async_unload_entry", return_value=True
+    ):
+        yield
+
+
+async def load(hass, entry, account_id: str) -> None:
+    """Load the entry (setup is mocked) signed in to account_id."""
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    entry.runtime_data = MagicMock()
+    entry.runtime_data.client.session = session(account_id)
+
+
+async def reconfigure(hass, entry, user_input=NEW_LOGIN):
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input
+    )
+    await hass.async_block_till_done()
+    return result
+
+
+class TestReconfigure:
+    async def test_asks_for_email_and_password(self, hass):
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+        result = await entry.start_reconfigure_flow(hass)
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "reconfigure"
+        assert result["errors"] == {}
+        fields = schema_fields(result)
+        assert list(fields) == ["email", "password"]
+        assert fields["email"][0].description == {"suggested_value": "User@Example.com"}
+        assert fields["password"][1].config["type"] == "password"
+
+    async def test_new_login_is_checked_saved_and_the_entry_reloaded(
+        self, hass, client_cls, setup_entry
+    ):
+        client_cls.return_value.sign_in.return_value = session("A")
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+
+        result = await reconfigure(hass, entry)
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "reconfigure_successful"
+        client_cls.assert_called_once_with("New@Example.com", "new-secret-pw")
+        assert entry.unique_id == "new@example.com"
+        assert entry.data == {
+            "email": "New@Example.com",
+            "password": "new-secret-pw",
+            "usage_days": 10,
+            "enable_gas": False,
+            "gas_price_per_kwh": 0.0,
+            "account_hash": account_hash(entry.entry_id, "A"),
+        }
+        setup_entry.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (InvalidAuth, "invalid_auth"),
+            (NoAccount, "no_account"),
+            (CannotConnect, "cannot_connect"),
+            (ValueError, "unknown"),
+        ],
+    )
+    async def test_failure_keeps_the_old_login(
+        self, hass, client_cls, setup_entry, error, expected
+    ):
+        client_cls.return_value.sign_in.side_effect = error
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+
+        result = await reconfigure(hass, entry)
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "reconfigure"
+        assert result["errors"] == {"base": expected}
+        assert (entry.data["email"], entry.data["password"]) == (
+            "User@Example.com",
+            "old",
+        )
+        assert entry.unique_id == "user@example.com"
+        setup_entry.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("account", "reason"),
+        [("A", "reconfigure_successful"), ("B", "wrong_account")],
+    )
+    async def test_after_a_refused_password_only_the_saved_account_is_accepted(
+        self, hass, client_cls, account, reason
+    ):
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+        with patch(
+            "custom_components.contact_energy.ContactEnergyClient"
+        ) as setup_client:
+            setup_client.return_value.ensure_signed_in.side_effect = InvalidAuth
+            await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+        client_cls.return_value.sign_in.return_value = session(account)
+
+        with patch(
+            "custom_components.contact_energy.async_setup_entry", return_value=True
+        ):
+            result = await reconfigure(hass, entry)
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == reason
+        assert (entry.data["password"] == "new-secret-pw") is (account == "A")
+
+    @pytest.mark.parametrize(
+        ("account", "reason"),
+        [("A", "reconfigure_successful"), ("B", "wrong_account")],
+    )
+    async def test_without_a_saved_account_the_loaded_sign_in_is_compared(
+        self, hass, client_cls, setup_entry, no_unload, account, reason
+    ):
+        entry = make_entry(hass)
+        await load(hass, entry, "A")
+        client_cls.return_value.sign_in.return_value = session(account)
+
+        result = await reconfigure(hass, entry)
+
+        assert result["reason"] == reason
+        assert entry.data.get("account_hash") == (
+            account_hash(entry.entry_id, "A") if account == "A" else None
+        )
+
+    async def test_the_saved_account_wins_over_the_loaded_sign_in(
+        self, hass, client_cls, setup_entry, no_unload
+    ):
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+        await load(hass, entry, "B")
+        client_cls.return_value.sign_in.return_value = session("B")
+
+        result = await reconfigure(hass, entry)
+
+        assert result["reason"] == "wrong_account"
+
+    async def test_unknown_account_is_refused_before_signing_in(self, hass, client_cls):
+        entry = make_entry(hass)
+        result = await entry.start_reconfigure_flow(hass)
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "account_unknown"
+        client_cls.assert_not_called()
+
+    async def test_an_email_another_entry_uses_is_refused_before_signing_in(
+        self, hass, client_cls
+    ):
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+        MockConfigEntry(domain=DOMAIN, unique_id="new@example.com").add_to_hass(hass)
+
+        result = await reconfigure(hass, entry)
+
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "already_configured"
+        client_cls.assert_not_called()
+        assert entry.unique_id == "user@example.com"
+
+    async def test_keeping_the_same_email_is_not_a_clash(
+        self, hass, client_cls, setup_entry
+    ):
+        client_cls.return_value.sign_in.return_value = session("A")
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+
+        result = await reconfigure(
+            hass, entry, {"email": "USER@example.com", "password": "new-secret-pw"}
+        )
+
+        assert result["reason"] == "reconfigure_successful"
+
+    @pytest.mark.parametrize("error", [None, RuntimeError("boom"), InvalidAuth])
+    async def test_the_password_is_not_logged(
+        self, hass, client_cls, setup_entry, caplog, error
+    ):
+        caplog.set_level(logging.DEBUG)
+        client_cls.return_value.sign_in.side_effect = error
+        client_cls.return_value.sign_in.return_value = session("A")
+        entry = make_entry(hass)
+        save_account(hass, entry, "A")
+
+        await reconfigure(hass, entry)
+
+        assert "new-secret-pw" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

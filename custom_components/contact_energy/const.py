@@ -4,9 +4,8 @@ from datetime import timedelta
 
 DOMAIN = "contact_energy"
 TITLE = "Contact Energy"
-SENSOR_USAGE_NAME = "Contact Energy Usage"
-SENSOR_GAS_USAGE_NAME = "Contact Energy Gas Usage"
 CONF_USAGE_DAYS = "usage_days"
+CONF_ACCOUNT_HASH = "account_hash"
 CONF_ENABLE_GAS = "enable_gas"
 CONF_GAS_PRICE_PER_KWH = "gas_price_per_kwh"
 DEFAULT_USAGE_DAYS = 90
