@@ -157,3 +157,46 @@ class TestStuckDay:
         await coordinator.async_rebuild(30)
 
         assert issue(hass) is None
+
+    async def test_removed_when_a_later_run_finishes(self, hass):
+        """Nothing before that run is waiting any more."""
+        client = contact_with(OLD)
+        coordinator = make_coordinator(hass, client, usage_days=30)
+        await coordinator.async_backfill()
+        assert issue(hass) is not None
+
+        await coordinator._async_refresh_electricity(OLD + timedelta(days=1), 5)
+
+        assert OLD not in client.days[-5:]
+        assert issue(hass) is None
+
+    async def test_kept_by_the_usual_refresh(self, hass):
+        """It always starts after the stuck day, which is still waiting."""
+        client = contact_with(OLD)
+        coordinator = make_coordinator(hass, client, usage_days=30)
+        await coordinator.async_backfill()
+
+        await coordinator._async_update_data()
+
+        assert issue(hass) is not None
+
+    async def test_kept_after_a_later_run_fails(self, hass):
+        """Here Contact is down: the later run's first request fails."""
+        client = contact_with(OLD, OLD + timedelta(days=1))
+        coordinator = make_coordinator(hass, client, usage_days=30)
+        await coordinator.async_backfill()
+
+        with pytest.raises(CannotConnect):
+            await coordinator._async_refresh_electricity(OLD + timedelta(days=1), 5)
+
+        assert issue(hass).translation_placeholders == {"date": OLD.isoformat()}
+
+    async def test_removed_when_the_day_leaves_the_history(self, hass, freezer):
+        client = contact_with(OLD)
+        coordinator = make_coordinator(hass, client, usage_days=30)
+        await coordinator.async_backfill()
+
+        freezer.tick(timedelta(days=11))
+        await coordinator._async_update_data()
+
+        assert issue(hass) is None

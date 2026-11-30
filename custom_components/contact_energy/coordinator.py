@@ -571,6 +571,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             )
         self._failed_day = failed_day
         self._failed_before_any_day = failed_day is not None and not fetched_a_day
+        self._clear_stuck_day_if_resolved(first_day, failure)
         if (
             failed_day is not None
             and not rebuild
@@ -613,6 +614,27 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             translation_key=STUCK_DAY_ISSUE_ID,
             translation_placeholders={"date": day.isoformat()},
         )
+
+    @callback
+    def _clear_stuck_day_if_resolved(
+        self, first_day: date, failure: ContactEnergyError | None
+    ) -> None:
+        """Remove the stuck-day repair issue once it no longer applies.
+
+        That is when the day has left the configured history, or a run
+        loading older history (not the usual recent refresh, which always
+        starts after it) finished without failing and started after it:
+        nothing before that run is waiting any more.
+        """
+        stuck = self._stuck_day
+        if stuck is None:
+            return
+        today = contact_today()
+        if stuck < today - timedelta(days=self.usage_days) or (
+            failure is None and stuck < first_day < today - timedelta(days=RECENT_DAYS)
+        ):
+            self._stuck_day = None
+            async_delete_stuck_day_issue(self.hass)
 
     async def _async_recorded_from(self, day: date) -> bool:
         """Return whether any electricity hour from the start of `day` on is recorded."""
