@@ -10,7 +10,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -128,6 +128,8 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
         self.gas_price_per_kwh = gas_price_of(entry)
         self._write_lock = asyncio.Lock()
         self._init_history()
+        # Whether the last gas refresh failed.
+        self.gas_unavailable = False
 
     async def _async_update_data(self) -> None:
         """Refresh the last few days of electricity, then gas."""
@@ -148,7 +150,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
                     "Contact Energy couldn't be reached or gave an unusable answer"
                 ) from err
             except NoAccount as err:
-                raise UpdateFailed(
+                raise ConfigEntryError(
                     "No Contact Energy account with a contract was found"
                 ) from err
 
@@ -218,7 +220,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
                         skipped.append(day)
                         failure = err
                         continue
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "Couldn't fetch usage for %s; it and the days after it will be "
                     "tried again at the next update",
                     day,
@@ -352,9 +354,20 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
         try:
             await self._async_refresh_gas()
         except CannotConnect, NoAccount:
-            _LOGGER.warning(
-                "Couldn't fetch gas usage; it will be tried again at the next update"
-            )
+            if self.gas_unavailable:
+                _LOGGER.debug("Gas usage is still unavailable")
+            else:
+                _LOGGER.warning(
+                    "Gas usage is unavailable; it will be tried again at each update"
+                )
+                self.gas_unavailable = True
+                # Unchanged data doesn't notify the entities.
+                self.async_update_listeners()
+        else:
+            if self.gas_unavailable:
+                _LOGGER.info("Gas usage is available again")
+                self.gas_unavailable = False
+                self.async_update_listeners()
 
     async def _async_refresh_gas(self) -> None:
         """Rewrite the last 24 months of gas usage, and its cost if a price is set."""
