@@ -12,7 +12,11 @@ from homeassistant.helpers.typing import ConfigType
 
 from .api import ContactEnergyClient
 from .const import DOMAIN, TITLE
-from .coordinator import ContactEnergyConfigEntry, ContactEnergyCoordinator
+from .coordinator import (
+    ContactEnergyConfigEntry,
+    ContactEnergyCoordinator,
+    async_delete_stuck_day_issue,
+)
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,7 +57,8 @@ async def async_setup_entry(
 async def async_unload_entry(
     hass: HomeAssistant, entry: ContactEnergyConfigEntry
 ) -> bool:
-    """Unload a config entry; the backfill task is cancelled with it."""
+    """Unload a config entry; a backfill or rebuild task is cancelled with it."""
+    async_delete_stuck_day_issue(hass)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 

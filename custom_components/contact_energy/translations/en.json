@@ -64,5 +64,11 @@
                 }
             }
         }
+    },
+    "issues": {
+        "stuck_day": {
+            "title": "Contact Energy usage for {date} can't be loaded",
+            "description": "Contact Energy didn't supply your electricity usage for {date}, so the days after it can't be loaded yet: nothing is skipped, so your totals don't get a gap. The integration tries that day again at the next update, or the next time Home Assistant starts, and this notice goes away once it loads.\n\nIf it doesn't clear within a few days, check whether Contact Energy's website shows usage for that day, then open an issue."
+        }
     }
 }

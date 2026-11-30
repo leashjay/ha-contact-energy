@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -66,6 +67,11 @@ PROGRESS_TITLE = "Contact Energy — loading usage history"
 REBUILD_NOTIFICATION_ID = f"{DOMAIN}_rebuild_history"
 REBUILD_TITLE = "Contact Energy — rebuilding usage history"
 
+# Repair issue shown while an older day keeps failing and holds up the days
+# after it. It names only the date.
+STUCK_DAY_ISSUE_ID = "stuck_day"
+TROUBLESHOOTING_URL = "https://github.com/leashjay/ha-contact-energy#troubleshooting"
+
 # Contact Energy only supplies New Zealand. Its days, and the times on its
 # usage points, are New Zealand time whatever Home Assistant's time zone is.
 CONTACT_TIME_ZONE = ZoneInfo("Pacific/Auckland")
@@ -99,6 +105,12 @@ def contact_today() -> date:
 def contact_midnight(day: date) -> datetime:
     """Return the start of a New Zealand day."""
     return datetime.combine(day, time(), CONTACT_TIME_ZONE)
+
+
+@callback
+def async_delete_stuck_day_issue(hass: HomeAssistant) -> None:
+    """Remove the repair issue about a day that can't be fetched, if shown."""
+    ir.async_delete_issue(hass, DOMAIN, STUCK_DAY_ISSUE_ID)
 
 
 def _option(entry: ConfigEntry, key: str, default: Any) -> Any:
@@ -163,6 +175,8 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         self.history_busy = False
         # The day that stopped the last run of _async_refresh_electricity.
         self._failed_day: date | None = None
+        # The day the stuck-day repair issue is shown for, if any.
+        self._stuck_day: date | None = None
 
     async def _async_update_data(self) -> None:
         """Refresh the last few days of electricity, then gas."""
@@ -498,6 +512,9 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             fetched_a_day = True
             failure = None
             raw.extend(day_raw)
+            if day == self._stuck_day:
+                self._stuck_day = None
+                async_delete_stuck_day_issue(self.hass)
 
         if skipped and fetched_a_day:
             _LOGGER.warning(
@@ -507,6 +524,14 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 skipped[0],
             )
         self._failed_day = failed_day
+        if (
+            failed_day is not None
+            and not rebuild
+            and fetched_a_day
+            and not isinstance(failure, InvalidAuth)
+            and failed_day < contact_today() - timedelta(days=RECENT_DAYS)
+        ):
+            self._report_stuck_day(failed_day)
         points = parse_hourly_points(raw)
         written = False
         if rebuild:
@@ -521,6 +546,28 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         if failure is not None:
             raise failure
         return written
+
+    @callback
+    def _report_stuck_day(self, day: date) -> None:
+        """Show a repair issue: an older day keeps failing and holds up the rest.
+
+        Only when Contact answered for an earlier day in the same run, so an
+        outage (where the first requests fail) doesn't raise it. Recent days
+        aren't reported: Contact is often still finalising them. A rebuild
+        doesn't report it either; its notification says which day failed.
+        """
+        self._stuck_day = day
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            STUCK_DAY_ISSUE_ID,
+            is_fixable=False,
+            is_persistent=False,
+            learn_more_url=TROUBLESHOOTING_URL,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=STUCK_DAY_ISSUE_ID,
+            translation_placeholders={"date": day.isoformat()},
+        )
 
     async def _async_recorded_from(self, day: date) -> bool:
         """Return whether any electricity hour from the start of `day` on is recorded."""

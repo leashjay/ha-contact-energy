@@ -2,10 +2,11 @@
 
 import asyncio
 from collections.abc import Generator
-from datetime import timedelta
+from datetime import date, timedelta
 import json
 import logging
 from pathlib import Path
+import re
 from unittest.mock import patch
 
 import pytest
@@ -20,7 +21,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.service import async_get_all_descriptions
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -196,6 +197,19 @@ class TestSetup:
         await hass.async_block_till_done()
 
         assert entry.state is ConfigEntryState.NOT_LOADED
+
+
+class TestStuckDayIssue:
+    async def test_unloading_removes_it(self, hass):
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        entry.runtime_data._report_stuck_day(date(2026, 5, 1))
+        issues = ir.async_get(hass)
+        assert issues.async_get_issue(DOMAIN, "stuck_day") is not None
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+        assert issues.async_get_issue(DOMAIN, "stuck_day") is None
 
 
 class TestBackfillAtSetup:
@@ -542,7 +556,7 @@ class TestRebuildAction:
         assert not entry.runtime_data.history_busy
 
 
-def test_action_and_errors_are_translated():
+def test_action_errors_and_issues_are_translated():
     """Hassfest checks the format; this checks nothing is missing or stale."""
     folder = Path(__file__).parents[1] / "custom_components" / DOMAIN
     strings = json.loads((folder / "strings.json").read_text(encoding="utf-8"))
@@ -554,3 +568,7 @@ def test_action_and_errors_are_translated():
     for name, action in actions.items():
         assert set(strings["services"][name]["fields"]) == set(action["fields"])
     assert set(strings["exceptions"]) == {"not_loaded", "already_running"}
+    assert set(strings["issues"]) == {"stuck_day"}
+    # The date is the only placeholder: no login or account details.
+    for text in strings["issues"]["stuck_day"].values():
+        assert set(re.findall(r"{(\w+)}", text)) == {"date"}
