@@ -304,10 +304,12 @@ class TestMigration:
         )
         assert registry.async_get(gas_id).unique_id == f"{entry.entry_id}_gas"
         # The same entities are used afterwards: no duplicates.
-        assert sorted(
+        usage = [
             e.entity_id
             for e in er.async_entries_for_config_entry(registry, entry.entry_id)
-        ) == sorted([electricity_id, gas_id])
+            if e.unique_id.endswith(("_electricity", "_gas"))
+        ]
+        assert sorted(usage) == sorted([electricity_id, gas_id])
         assert hass.states.get(electricity_id).state == "0"
 
     async def test_entity_ids_and_user_settings_are_kept(self, hass):

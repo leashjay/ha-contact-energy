@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.components.recorder.models import StatisticMeanType
@@ -26,6 +27,7 @@ from custom_components.contact_energy.statistics import (
     LONG_LOOKBACK,
     GasPoint,
     HourlyPoint,
+    offpeak_hours_of,
     async_baseline_sums,
     async_last_recorded_before,
     async_publish,
@@ -433,3 +435,34 @@ class TestRecorder:
             {"sum"},
         )
         assert [r["sum"] for r in rows[KWH_STATISTIC_ID]] == [4.0]
+
+
+class TestOffpeakHours:
+    NZ_ZONE = ZoneInfo("Pacific/Auckland")
+
+    def point(self, hour_utc, kwh, offpeak):
+        return HourlyPoint(
+            start=datetime(2026, 11, 29, hour_utc, tzinfo=UTC),
+            kwh=kwh,
+            dollars=None,
+            offpeak_kwh=offpeak,
+            currency=None,
+        )
+
+    def test_hours_are_in_the_given_zone_and_must_be_wholly_offpeak(self):
+        points = [
+            self.point(10, 1.0, 1.0),  # 23:00 NZDT, wholly off-peak
+            self.point(11, 1.0, 0.4),  # 00:00, partly
+            self.point(12, 0.0, 0.0),  # 01:00, nothing used
+            self.point(13, 2.0, 2.5),  # 02:00, more than wholly
+        ]
+        assert offpeak_hours_of(points, self.NZ_ZONE) == frozenset({23, 2})
+
+    def test_hours_without_usage_are_ignored(self):
+        """A night with nothing used ("0.000") says nothing about the rate."""
+        points = [self.point(10, 1.0, 1.0), self.point(10, 0.0, 0.0)]
+        assert offpeak_hours_of(points, self.NZ_ZONE) == frozenset({23})
+
+    def test_one_peak_point_makes_the_hour_peak(self):
+        points = [self.point(10, 1.0, 1.0), self.point(10, 1.0, 0.0)]
+        assert offpeak_hours_of(points, self.NZ_ZONE) == frozenset()

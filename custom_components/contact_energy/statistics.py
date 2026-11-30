@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 import logging
 from typing import Any
 
@@ -154,6 +154,26 @@ def electricity_statistics(
     return kwh, dollars, offpeak
 
 
+def offpeak_hours_of(
+    points: Iterable[HourlyPoint], time_zone: tzinfo
+) -> frozenset[int]:
+    """Return the hours of the day whose every point was wholly off-peak.
+
+    An hour counts only if each point at that hour of the day with any usage
+    had all of its kWh billed off-peak, so a plan whose off-peak hours differ by day (e.g.
+    weekends) shows those hours as peak rather than guessing.
+    """
+    wholly: dict[int, bool] = {}
+    for point in points:
+        if point.kwh <= 0:
+            # Nothing used says nothing about the rate.
+            continue
+        hour = point.start.astimezone(time_zone).hour
+        offpeak = point.offpeak_kwh >= point.kwh
+        wholly[hour] = wholly.get(hour, True) and offpeak
+    return frozenset(hour for hour, offpeak in wholly.items() if offpeak)
+
+
 @callback
 def async_publish(
     hass: HomeAssistant,
@@ -258,3 +278,28 @@ async def async_recorded_between(
         {"sum"},
     )
     return any(r.get("sum") is not None for r in rows.get(statistic_id, []))
+
+
+async def async_recorded_days(
+    hass: HomeAssistant,
+    statistic_id: str,
+    start: datetime,
+    end: datetime,
+    time_zone: tzinfo,
+) -> set[date]:
+    """Return the days (in time_zone) with any hour recorded from start to end."""
+    rows = await get_recorder_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start,
+        end,
+        {statistic_id},
+        "hour",
+        None,
+        {"sum"},
+    )
+    return {
+        dt_util.utc_from_timestamp(r["start"]).astimezone(time_zone).date()
+        for r in rows.get(statistic_id, [])
+        if r.get("sum") is not None
+    }

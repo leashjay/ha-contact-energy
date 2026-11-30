@@ -16,6 +16,9 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -25,6 +28,8 @@ from .api import CannotConnect, ContactEnergyClient, InvalidAuth, NoAccount
 from .const import (
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
+    CONF_OFFPEAK_RATE,
+    CONF_PEAK_RATE,
     CONF_USAGE_DAYS,
     DEFAULT_USAGE_DAYS,
     DOMAIN,
@@ -39,6 +44,17 @@ _USAGE_DAYS_VALIDATOR = vol.All(int, vol.Range(min=1, max=MAX_USAGE_DAYS))
 # 0 means "don't track gas cost" — Contact Energy's API reports no gas cost
 # data, so this is the only way to get a gas cost statistic at all.
 _GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), vol.Range(min=0))
+
+# Dollars, not cents, per kWh: NZ rates are well under $2.
+_RATE_SELECTOR = NumberSelector(
+    NumberSelectorConfig(
+        min=0,
+        max=2,
+        step="any",
+        mode=NumberSelectorMode.BOX,
+        unit_of_measurement="$/kWh",
+    )
+)
 
 _EMAIL_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.EMAIL, autocomplete="username")
@@ -150,6 +166,8 @@ class ContactEnergyOptionsFlow(OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         """Manage usage-history and gas-tracking options."""
         if user_input is not None:
+            # A rate left empty isn't submitted, so saving drops it and the
+            # bill's rate is used again.
             return self.async_create_entry(data=user_input)
 
         entry = self.config_entry
@@ -171,6 +189,12 @@ class ContactEnergyOptionsFlow(OptionsFlowWithReload):
                 vol.Optional(
                     CONF_GAS_PRICE_PER_KWH, default=current_gas_price
                 ): _GAS_PRICE_VALIDATOR,
+                **{
+                    vol.Optional(
+                        key, description={"suggested_value": entry.options.get(key)}
+                    ): _RATE_SELECTOR
+                    for key in (CONF_PEAK_RATE, CONF_OFFPEAK_RATE)
+                },
             }
         )
         return self.async_show_form(step_id="init", data_schema=options_schema)

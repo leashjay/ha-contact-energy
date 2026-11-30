@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 import logging
+import math
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -17,6 +19,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import (
+    BillDetails,
     CannotConnect,
     ContactEnergyClient,
     ContactEnergyError,
@@ -26,6 +29,8 @@ from .api import (
 from .const import (
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
+    CONF_OFFPEAK_RATE,
+    CONF_PEAK_RATE,
     CONF_USAGE_DAYS,
     DEFAULT_USAGE_DAYS,
     DOLLAR_STATISTIC_ID,
@@ -45,9 +50,11 @@ from .statistics import (
     async_last_recorded_before,
     async_publish,
     async_recorded_between,
+    async_recorded_days,
     cumulative,
     currency_of,
     electricity_statistics,
+    offpeak_hours_of,
     parse_gas_points,
     parse_hourly_points,
 )
@@ -55,6 +62,20 @@ from .statistics import (
 _LOGGER = logging.getLogger(__name__)
 
 type ContactEnergyConfigEntry = ConfigEntry[ContactEnergyCoordinator]
+
+
+@dataclass(frozen=True, slots=True)
+class ContactEnergyData:
+    """What the sensors show; the usage itself goes to long-term statistics."""
+
+    # The last bill details read, kept when a later fetch fails.
+    bill: BillDetails | None = None
+    # Hours of the day (New Zealand time, 0-23) that recent usage shows as
+    # wholly off-peak.
+    offpeak_hours: frozenset[int] = field(default_factory=frozenset)
+    # Days with hourly electricity recorded in the last HISTORY_WINDOW_DAYS.
+    history_days: int = 0
+
 
 # Spacing between per-day usage requests, so a long backfill (up to 365
 # requests) doesn't burst the API.
@@ -83,6 +104,17 @@ MAX_GAP_DAYS_PER_REFRESH = 31
 # A run stops once this many of its first requests have all failed: Contact
 # is probably down, so there's no point walking up to a year of days.
 MAX_FAILURES_BEFORE_STOPPING = 3
+
+# Recent usage, in days, that the off-peak hours of the day are read from.
+OFFPEAK_LOOKBACK_DAYS = 14
+
+# How often the bill is read: it changes once a billing period.
+BILL_INTERVAL = timedelta(hours=23)
+# How soon a bill that couldn't be read is tried again.
+BILL_RETRY_INTERVAL = timedelta(hours=1)
+
+# The window "History stored" counts recorded days in.
+HISTORY_WINDOW_DAYS = MAX_USAGE_DAYS + 30
 
 _ELECTRICITY_IDS = {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID, OFFPEAK_KWH_STATISTIC_ID}
 _GAS_IDS = {GAS_KWH_STATISTIC_ID, GAS_DOLLAR_STATISTIC_ID}
@@ -121,7 +153,16 @@ def gas_price_of(entry: ConfigEntry) -> float:
     return max(0.0, price)
 
 
-class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
+def rate_override_of(entry: ConfigEntry, key: str) -> float | None:
+    """Return a rate override (NZD per kWh), or None to use the bill's rate."""
+    try:
+        rate = float(entry.options[key])
+    except KeyError, TypeError, ValueError:
+        return None
+    return rate if math.isfinite(rate) and rate >= 0 else None
+
+
+class ContactEnergyCoordinator(DataUpdateCoordinator[ContactEnergyData]):
     """Refreshes recent usage every few hours and loads older history once.
 
     It holds no data: everything goes to long-term statistics. The refresh
@@ -150,16 +191,25 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         self.usage_days = usage_days_of(entry)
         self.enable_gas = bool(_option(entry, CONF_ENABLE_GAS, False))
         self.gas_price_per_kwh = gas_price_of(entry)
+        self.peak_rate_override = rate_override_of(entry, CONF_PEAK_RATE)
+        self.offpeak_rate_override = rate_override_of(entry, CONF_OFFPEAK_RATE)
+        self.data = ContactEnergyData()
         self._write_lock = asyncio.Lock()
         # Gap filling stays off for the refresh made during setup, so setup
         # never waits on a long fetch; async_load_history turns it on.
         self._fill_gaps = False
         # Whether the last refresh stopped short of yesterday to cap its size.
         self._gap_remaining = False
+        self._offpeak_hours: frozenset[int] = frozenset()
+        self._next_bill_fetch: datetime | None = None
+        # Days written since the last update started, which the recorder may
+        # not have committed yet when "History stored" is counted.
+        self._written_days: set[date] = set()
 
-    async def _async_update_data(self) -> None:
-        """Refresh the last few days of electricity, then gas."""
+    async def _async_update_data(self) -> ContactEnergyData:
+        """Refresh the last few days of electricity, then gas, then the bill."""
         async with self._write_lock:
+            self._written_days = set()
             try:
                 await self.hass.async_add_executor_job(self.client.ensure_signed_in)
                 await self._async_refresh_electricity(
@@ -167,6 +217,11 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 )
                 if self.enable_gas:
                     await self._async_refresh_gas_or_warn()
+                return ContactEnergyData(
+                    bill=await self._async_fetch_bill_or_keep(),
+                    offpeak_hours=self._offpeak_hours,
+                    history_days=await self._async_history_days(),
+                )
             except InvalidAuth as err:
                 raise ConfigEntryAuthFailed(
                     "Contact Energy refused the email address or password"
@@ -228,18 +283,21 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                     "Loading usage history stopped: Contact Energy refused the password"
                 )
                 self.config_entry.async_start_reauth(self.hass)
-                return True
+                done = True
             except CannotConnect, NoAccount:
                 _LOGGER.warning(
                     "Loading usage history stopped at a failed request; the missing "
                     "days will be fetched again later"
                 )
-                return False
+                done = False
+            else:
+                done = True
             finally:
                 persistent_notification.async_dismiss(
                     self.hass, PROGRESS_NOTIFICATION_ID
                 )
-            return True
+            await self._async_update_history_stored()
+            return done
 
     async def _async_history_recorded(self) -> bool:
         """Return whether the start of the configured window is already recorded.
@@ -407,6 +465,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         count those hours twice.
         """
         points = sorted(points, key=lambda p: p.start)
+        self._note_written(points)
         baselines = await async_baseline_sums(
             self.hass, _ELECTRICITY_IDS, points[0].start
         )
@@ -487,3 +546,68 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                     baselines[GAS_DOLLAR_STATISTIC_ID],
                 ),
             )
+
+    def _note_written(self, points: list[HourlyPoint]) -> None:
+        """Note the days written, and the off-peak hours in the recent ones."""
+        self._written_days.update(
+            p.start.astimezone(CONTACT_TIME_ZONE).date() for p in points
+        )
+        recent_start = contact_midnight(
+            contact_today() - timedelta(days=OFFPEAK_LOOKBACK_DAYS)
+        )
+        if recent := [p for p in points if p.start >= recent_start]:
+            self._offpeak_hours = offpeak_hours_of(recent, CONTACT_TIME_ZONE)
+
+    async def _async_fetch_bill_or_keep(self) -> BillDetails | None:
+        """Return the current bill details, or the last ones if they can't be fetched.
+
+        The bill only feeds the rate and bill sensors: no failure here,
+        including a refused password, may fail the usage update (a refused
+        password still asks the user to sign in again). It is read at most
+        once a day, and an hour after a failure.
+        """
+        now = dt_util.utcnow()
+        if self._next_bill_fetch is not None and now < self._next_bill_fetch:
+            return self.data.bill
+        self._next_bill_fetch = now + BILL_RETRY_INTERVAL
+        try:
+            bill = await self.hass.async_add_executor_job(
+                self.client.fetch_bill_details
+            )
+        except NoAccount:
+            _LOGGER.debug("No business partner id for this login; skipping the bill")
+        except InvalidAuth:
+            _LOGGER.warning(
+                "Couldn't fetch the bill details: Contact Energy refused the "
+                "password; keeping the last ones"
+            )
+            self.config_entry.async_start_reauth(self.hass)
+        except Exception as err:  # noqa: BLE001
+            # Only the type: the bill's contents never reach the log.
+            _LOGGER.warning(
+                "Couldn't fetch the bill details (%s); keeping the last ones",
+                type(err).__name__,
+            )
+        else:
+            self._next_bill_fetch = now + BILL_INTERVAL
+            return bill
+        return self.data.bill
+
+    async def _async_update_history_stored(self) -> None:
+        """Update "History stored" after the backfill, without a refresh."""
+        self.data = replace(self.data, history_days=await self._async_history_days())
+        self.async_update_listeners()
+
+    async def _async_history_days(self) -> int:
+        """Return how many days have hourly electricity recorded in the window."""
+        today = contact_today()
+        start = contact_midnight(today - timedelta(days=HISTORY_WINDOW_DAYS))
+        recorded = await async_recorded_days(
+            self.hass,
+            KWH_STATISTIC_ID,
+            start,
+            contact_midnight(today + timedelta(days=1)),
+            CONTACT_TIME_ZONE,
+        )
+        window_start = start.date()
+        return len(recorded | {d for d in self._written_days if d >= window_start})

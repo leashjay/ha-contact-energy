@@ -4,7 +4,12 @@ from datetime import date, datetime
 import time
 from zoneinfo import ZoneInfo
 
-from custom_components.contact_energy.api import CannotConnect, NoAccount, Session
+from custom_components.contact_energy.api import (
+    BillDetails,
+    CannotConnect,
+    NoAccount,
+    Session,
+)
 
 NZ = ZoneInfo("Pacific/Auckland")
 
@@ -32,6 +37,8 @@ class FakeClient:
         self.events: list[str] | None = None
         # The last day each hourly request said it would ask for.
         self.throughs: list[date | None] = []
+        self.bill: BillDetails | Exception = BillDetails()
+        self.bill_requests = 0
         self.forgets = 0
 
     def ensure_signed_in(self) -> Session:
@@ -55,6 +62,14 @@ class FakeClient:
 
     def forget_range(self) -> None:
         self.forgets += 1
+
+    def fetch_bill_details(self) -> BillDetails:
+        self.bill_requests += 1
+        if self.events is not None:
+            self.events.append("bill")
+        if isinstance(self.bill, Exception):
+            raise self.bill
+        return self.bill
 
     def fetch_gas_usage(self, start: date, end: date) -> list[dict]:
         self.gas_requests.append((start, end))
