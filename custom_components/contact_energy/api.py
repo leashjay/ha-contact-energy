@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import logging
+import math
+import re
 import threading
 import time
 from typing import Any
@@ -54,6 +56,11 @@ RANGE_CACHE_SECONDS = 600
 
 _DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.%f%z"
 
+# A bill rate per kWh, or daily charge, outside these (NZD) is taken as
+# misread rather than shown.
+_MAX_RATE_PER_KWH = 2.0
+_MAX_DAILY_CHARGE = 20.0
+
 
 class ContactEnergyError(Exception):
     """Talking to Contact Energy failed."""
@@ -69,6 +76,24 @@ class InvalidAuth(ContactEnergyError):
 
 class NoAccount(ContactEnergyError):
     """The login has no account with a contract."""
+
+
+@dataclass(frozen=True, slots=True)
+class BillDetails:
+    """The numbers read from the current bill; None for anything not read safely.
+
+    Only these values are kept: never the bill itself, which carries the
+    customer's name and address.
+    """
+
+    # NZD per kWh
+    peak_rate: float | None = None
+    offpeak_rate: float | None = None
+    # NZD per day
+    daily_charge: float | None = None
+    next_bill_date: date | None = None
+    # NZD
+    next_bill_amount: float | None = None
 
 
 @dataclass(slots=True)
@@ -99,6 +124,9 @@ class Session:
     account_id: str
     electricity_contract: str
     gas_contract: str | None
+    # Contact's business partner id, needed for the bill; None if the login
+    # didn't give one.
+    business_partner: str | None = field(default=None, repr=False)
 
 
 class ContactEnergyClient:
@@ -223,6 +251,44 @@ class ContactEnergyClient:
             time.sleep(REQUEST_SPACING_SECONDS)
             return self._fetch_uncovered_day(day)
 
+    def fetch_bill_details(self) -> BillDetails:
+        """Return the rates, daily charge and next bill from the current bill.
+
+        Only numbers and dates are read from the response; it is never kept,
+        logged or put in an error. Raises NoAccount if the login gave no
+        business partner id, CannotConnect if the bill can't be fetched.
+        """
+        session = self.ensure_signed_in()
+        if not session.business_partner:
+            raise NoAccount
+        query = urlencode({"ba": session.account_id, "bp": session.business_partner})
+        try:
+            response = requests.get(
+                f"{URL_BASE}/interactive-bill?{query}",
+                # The same headers as the customer and usage requests: which
+                # one this endpoint checks hasn't been confirmed.
+                headers={
+                    "x-api-key": self._api_key,
+                    "session": session.session,
+                    "authorization": session.token,
+                },
+                timeout=_TIMEOUT,
+            )
+        except requests.RequestException as err:
+            _LOGGER.warning("Failed to fetch the bill: %s", type(err).__name__)
+            raise CannotConnect from None
+        if response.status_code != requests.codes.ok:
+            _LOGGER.warning("Failed to fetch the bill: HTTP %s", response.status_code)
+            raise CannotConnect
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            _LOGGER.warning("Failed to fetch the bill: unexpected response")
+            raise CannotConnect
+        return parse_bill(data)
+
     def _fetch_day(self, day: date) -> list[dict[str, Any]]:
         session = self.ensure_signed_in()
         day_text = day.isoformat()
@@ -260,10 +326,10 @@ class ContactEnergyClient:
         if self._credentials_refused:
             # No request: the password was already refused once.
             raise InvalidAuth
-        token = self._request_token()
+        token, business_partner = self._request_token()
         issued_at = time.monotonic()
         session_id = self._request_session()
-        account_id, contract_ids = self._load_account(session_id)
+        account_id, contract_ids, customer_bp = self._load_account(session_id)
         electricity, gas = _pick_contracts(
             contract_ids,
             self._find_hourly_contract(token, account_id, contract_ids)
@@ -278,11 +344,13 @@ class ContactEnergyClient:
             account_id=account_id,
             electricity_contract=electricity,
             gas_contract=gas,
+            business_partner=business_partner or customer_bp,
         )
         _LOGGER.debug("Signed in")
         return self._session
 
-    def _request_token(self) -> str:
+    def _request_token(self) -> tuple[str, str | None]:
+        """Return the login token, and the business partner id if the answer has one."""
         others = [k for k in API_KEYS if k != self._api_key]
         for key in (self._api_key, *others[:1]):
             try:
@@ -312,14 +380,15 @@ class ContactEnergyClient:
             _LOGGER.error("Failed to sign in: HTTP %s", response.status_code)
             raise CannotConnect
         try:
-            token = response.json()["token"]
+            data = response.json()
+            token = data["token"]
         except ValueError, KeyError, TypeError:
             _LOGGER.error("Failed to sign in: unexpected response")
             raise CannotConnect from None
         if not isinstance(token, str) or not token:
             _LOGGER.error("Failed to sign in: unexpected response")
             raise CannotConnect
-        return token
+        return token, _id_or_none(data.get("bp"))
 
     def _request_session(self) -> str:
         try:
@@ -345,8 +414,12 @@ class ContactEnergyClient:
             raise CannotConnect
         return session_id
 
-    def _load_account(self, session_id: str) -> tuple[str, list[str]]:
-        """Return the first account's id and its contract ids, in listed order."""
+    def _load_account(self, session_id: str) -> tuple[str, list[str], str | None]:
+        """Return the first account's id, contract ids and business partner id.
+
+        Contract ids are in listed order; the business partner id is None if
+        the answer has none.
+        """
         try:
             response = requests.get(
                 f"{URL_BASE}/customer/v2?{urlencode({'fetchAccounts': 'true'})}",
@@ -382,7 +455,8 @@ class ContactEnergyClient:
             for c in contracts
             if isinstance(c, dict) and c.get("contractId") not in (None, "")
         ]
-        return str(account_id), ids
+        bp = data.get("bp") if isinstance(data, dict) else None
+        return str(account_id), ids, _id_or_none(bp)
 
     def _find_hourly_contract(
         self, token: str, account_id: str, contract_ids: list[str]
@@ -558,6 +632,13 @@ def _pick_contracts(
     return contract_ids[0], (contract_ids[1] if len(contract_ids) > 1 else None)
 
 
+def _id_or_none(value: Any) -> str | None:
+    """Return an id from a response as text; None if it is missing or not an id."""
+    if isinstance(value, bool) or not isinstance(value, str | int) or value == "":
+        return None
+    return str(value)
+
+
 def _split_by_day(
     raw: list[dict[str, Any]], first: date, last: date
 ) -> dict[date, list[dict[str, Any]]]:
@@ -575,3 +656,126 @@ def _split_by_day(
         if first <= day <= last:
             days.setdefault(day, []).append(point)
     return days
+
+
+# Words in a charge's description that mark the off-peak rate.
+_OFFPEAK_WORDS = re.compile(r"off[\s-]?peak|night|free", re.IGNORECASE)
+# A time range such as "9PM - 7AM" or "21:00-07:00".
+_TIME_RANGE = re.compile(
+    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:-|–|to)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
+    re.IGNORECASE,
+)
+
+
+def parse_bill(data: dict[str, Any]) -> BillDetails:
+    """Read the rates, daily charge and next bill from a bill response.
+
+    The format comes from another project's parser and hasn't been checked
+    against a real bill, so anything unexpected is left as None rather than
+    guessed. A variable charge is off-peak if its description says so or
+    names a time range over midnight, otherwise peak; gas charges are
+    ignored. A rate is only given when every charge of its kind has the same
+    price.
+    """
+    peak: set[float] = set()
+    offpeak: set[float] = set()
+    for description, price in _charges(data.get("VariableCharges"), "cents"):
+        if "gas" in description.lower():
+            continue
+        if price > _MAX_RATE_PER_KWH:
+            # Unreadable or not a rate per kWh: neither rate can be trusted.
+            peak.add(math.nan)
+            offpeak.add(math.nan)
+            continue
+        (offpeak if _is_offpeak(description) else peak).add(price)
+    return BillDetails(
+        peak_rate=_only(peak),
+        offpeak_rate=_only(offpeak),
+        daily_charge=_daily_charge(data.get("FixedCharges")),
+        next_bill_date=_date(data.get("NextBillDate")),
+        next_bill_amount=_amount(data.get("TotalAmount")),
+    )
+
+
+def _charges(raw: Any, default_currency: str) -> list[tuple[str, float]]:
+    """Return (description, NZD price) for each readable charge."""
+    charges = []
+    for charge in raw if isinstance(raw, list) else []:
+        if not isinstance(charge, dict):
+            continue
+        price = _amount(charge.get("Price"))
+        if price is None or price < 0:
+            continue
+        currency = str(charge.get("CurrencyType") or default_currency).lower()
+        if currency == "cents":
+            price /= 100
+        elif currency != "dollars":
+            continue
+        description = charge.get("Description")
+        charges.append((description if isinstance(description, str) else "", price))
+    return charges
+
+
+def _is_offpeak(description: str) -> bool:
+    if _OFFPEAK_WORDS.search(description):
+        return True
+    if (match := _TIME_RANGE.search(description)) is None:
+        return False
+    start = _hour(match.group(1), match.group(2), match.group(3))
+    end = _hour(match.group(4), match.group(5), match.group(6))
+    return start is not None and end is not None and end <= start
+
+
+def _hour(hour: str, minute: str | None, meridiem: str | None) -> float | None:
+    """Return a time of day in hours (e.g. 21.5), or None if it isn't one."""
+    value = int(hour)
+    if meridiem:
+        if not 1 <= value <= 12:
+            return None
+        value = value % 12 + (12 if meridiem.lower() == "pm" else 0)
+    elif value > 24:
+        return None
+    return value % 24 + int(minute or 0) / 60
+
+
+def _only(prices: set[float]) -> float | None:
+    """Return the one price in the set, or None if there are none or several."""
+    if len(prices) != 1:
+        return None
+    price = next(iter(prices))
+    return None if math.isnan(price) else round(price, 5)
+
+
+def _daily_charge(raw: Any) -> float | None:
+    """Return the daily charge: the ZCODLY line, else the only fixed charge."""
+    lines = [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
+    daily = [c for c in lines if c.get("LineItemType") == "ZCODLY"] or (
+        lines if len(lines) == 1 else []
+    )
+    charges = _charges(daily, "dollars")
+    if len(charges) != 1 or charges[0][1] > _MAX_DAILY_CHARGE:
+        return None
+    return round(charges[0][1], 5)
+
+
+def _amount(value: Any) -> float | None:
+    """Return a money amount from a number or text such as "$1,234.50"."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().replace("$", "").replace(",", "")
+    try:
+        amount = float(value)
+    except TypeError, ValueError:
+        return None
+    return amount if math.isfinite(amount) else None
+
+
+def _date(value: Any) -> date | None:
+    """Return the date from text such as "2026-09-17T00:00:00+13:00"."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None

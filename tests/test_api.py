@@ -14,11 +14,13 @@ from custom_components.contact_energy.api import (
     TOKEN_JUST_ISSUED,
     TOKEN_MAX_AGE,
     URL_BASE,
+    BillDetails,
     CannotConnect,
     ContactEnergyClient,
     InvalidAuth,
     NoAccount,
     Session,
+    parse_bill,
 )
 
 LOGIN = f"{URL_BASE}/login/v2"
@@ -1108,3 +1110,291 @@ class TestRangeFetching:
         RangeContact(contact, published=[])
         client.fetch_hourly_usage(D1, D1 + timedelta(days=6))
         assert sleeps == [0.2]
+
+
+# ---------------------------------------------------------------------------
+# Business partner id and the bill
+# ---------------------------------------------------------------------------
+
+BILL_URL = f"{URL_BASE}/interactive-bill"
+
+BILL = {
+    "TotalAmount": "615.67",
+    "NextBillDate": "2026-09-17T00:00:00+12:00",
+    "StartBillingPeriod": "2026-08-18T00:00:00+12:00",
+    "EndBillingPeriod": "2026-09-17T00:00:00+12:00",
+    "VariableCharges": [
+        {"Description": "7AM - 9PM", "Price": "32.700", "CurrencyType": "cents"},
+        {"Description": "9PM - 7AM", "Price": "16.100", "CurrencyType": "cents"},
+    ],
+    "FixedCharges": [{"LineItemType": "ZCODLY", "Price": "2.885"}],
+}
+
+
+class TestBusinessPartner:
+    def test_comes_from_the_login(self, client, contact):
+        contact.mock.post(LOGIN, json={"token": "tok", "bp": "5550001"})
+        assert client.sign_in().business_partner == "5550001"
+
+    def test_falls_back_to_the_customer_answer(self, client, contact):
+        contact.mock.get(CUSTOMER, json={**accounts(2), "bp": 5550002})
+        assert client.sign_in().business_partner == "5550002"
+
+    @pytest.mark.parametrize("bp", [None, "", {"id": 1}, ["1"], True])
+    def test_none_without_a_usable_id(self, client, contact, bp):
+        contact.mock.post(LOGIN, json={"token": "tok", "bp": bp})
+        assert client.sign_in().business_partner is None
+
+    def test_not_in_the_repr(self, client, contact):
+        contact.mock.post(LOGIN, json={"token": "tok", "bp": "5550001"})
+        assert "5550001" not in repr(client.sign_in())
+
+
+@pytest.fixture
+def billed(contact):
+    contact.mock.post(LOGIN, json={"token": "tok", "bp": "5550001"})
+    return contact
+
+
+class TestFetchBill:
+    def test_request(self, client, billed):
+        bill = billed.mock.get(BILL_URL, json=BILL)
+
+        client.fetch_bill_details()
+
+        request = bill.last_request
+        assert request.qs == {"ba": ["1"], "bp": ["5550001"]}
+        assert request.headers["x-api-key"] == API_KEYS[0]
+        assert request.headers["session"] == "sess"
+        assert request.headers["authorization"] == "tok"
+
+    def test_reads_the_bill(self, client, billed):
+        billed.mock.get(BILL_URL, json=BILL)
+        assert client.fetch_bill_details() == BillDetails(
+            peak_rate=0.327,
+            offpeak_rate=0.161,
+            daily_charge=2.885,
+            next_bill_date=date(2026, 9, 17),
+            next_bill_amount=615.67,
+        )
+
+    def test_no_business_partner_is_no_account(self, client, contact):
+        bill = contact.mock.get(BILL_URL, json=BILL)
+        with pytest.raises(NoAccount):
+            client.fetch_bill_details()
+        assert not bill.called
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status_code": 500},
+            {"status_code": 401},
+            {"exc": requests.ConnectionError("https://secret")},
+            {"text": "not json"},
+            {"json": [BILL]},
+        ],
+    )
+    def test_failures_are_cannot_connect(self, client, billed, kwargs):
+        billed.mock.get(BILL_URL, **kwargs)
+        with pytest.raises(CannotConnect):
+            client.fetch_bill_details()
+
+
+def charge(description, price, currency="cents"):
+    return {"Description": description, "Price": price, "CurrencyType": currency}
+
+
+class TestParseBill:
+    def test_empty_bill_reads_nothing(self):
+        assert parse_bill({}) == BillDetails()
+
+    @pytest.mark.parametrize(
+        ("charges", "peak", "offpeak"),
+        [
+            # words
+            ([charge("Day", "30"), charge("Night", "15")], 0.3, 0.15),
+            ([charge("Anytime", "30"), charge("Off-peak", "15")], 0.3, 0.15),
+            ([charge("Peak", "30"), charge("Offpeak", "15")], 0.3, 0.15),
+            ([charge("Peak", "30"), charge("Free hour of power", "0")], 0.3, 0.0),
+            # time ranges, 12- and 24-hour
+            ([charge("7am - 11pm", "30"), charge("11pm - 7am", "15")], 0.3, 0.15),
+            ([charge("07:00-21:00", "30"), charge("21:00 to 07:00", "15")], 0.3, 0.15),
+            ([charge("9PM - 12AM", "0")], None, 0.0),
+            # dollars
+            ([charge("Peak", "0.30", "dollars")], 0.3, None),
+            ([charge("Peak", "$0.30", "Dollars")], 0.3, None),
+            # a single anytime rate
+            ([charge("Uncontrolled", 28.5)], 0.285, None),
+            # two different peak prices: not sure which
+            ([charge("Peak", "30"), charge("Levy", "0.1")], None, None),
+            # the same price twice is fine
+            (
+                [charge("Weekday 7AM - 9PM", "30"), charge("Weekend 7AM - 9PM", "30")],
+                0.3,
+                None,
+            ),
+            # gas charges are ignored
+            ([charge("Peak", "30"), charge("Gas usage", "12")], 0.3, None),
+            # implausible rate: neither rate trusted
+            ([charge("Peak", "300", "dollars"), charge("Night", "15")], None, None),
+            # unreadable lines are skipped
+            (
+                [
+                    charge("Peak", "x"),
+                    charge("Peak", "30"),
+                    "junk",
+                    charge("Night", "-1"),
+                ],
+                0.3,
+                None,
+            ),
+            ([charge("Peak", "30", "pounds")], None, None),
+            ([charge(None, "30")], 0.3, None),
+            ([charge("25 - 3 nonsense", "30")], 0.3, None),
+            ([charge("13pm - 7am", "30")], 0.3, None),
+            ("not a list", None, None),
+        ],
+    )
+    def test_rates(self, charges, peak, offpeak):
+        bill = parse_bill({"VariableCharges": charges})
+        assert (bill.peak_rate, bill.offpeak_rate) == (
+            pytest.approx(peak) if peak is not None else None,
+            pytest.approx(offpeak) if offpeak is not None else None,
+        )
+
+    @pytest.mark.parametrize(
+        ("fixed", "expected"),
+        [
+            ([{"LineItemType": "ZCODLY", "Price": "2.885"}], 2.885),
+            (
+                [
+                    {"LineItemType": "OTHER", "Price": "9"},
+                    {"LineItemType": "ZCODLY", "Price": 1.5},
+                ],
+                1.5,
+            ),
+            ([{"Description": "Daily charge", "Price": "2.1"}], 2.1),
+            ([{"Price": "210", "CurrencyType": "cents"}], 2.1),
+            ([{"Price": "1"}, {"Price": "2"}], None),
+            ([{"Price": "45"}], None),
+            ([{"Price": "x"}], None),
+            ([], None),
+            (None, None),
+        ],
+    )
+    def test_daily_charge(self, fixed, expected):
+        assert parse_bill({"FixedCharges": fixed}).daily_charge == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("2026-09-17T00:00:00+12:00", date(2026, 9, 17)),
+            ("2026-09-17", date(2026, 9, 17)),
+            ("17/09/2026", None),
+            (20260917, None),
+            (None, None),
+        ],
+    )
+    def test_next_bill_date(self, value, expected):
+        assert parse_bill({"NextBillDate": value}).next_bill_date == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("615.67", 615.67),
+            ("$1,234.50", 1234.5),
+            (12, 12.0),
+            ("NaN", None),
+            ("x", None),
+            (True, None),
+            (None, None),
+        ],
+    )
+    def test_next_bill_amount(self, value, expected):
+        assert parse_bill({"TotalAmount": value}).next_bill_amount == expected
+
+
+class TestBillPrivacy:
+    """The bill names the customer and their address: none of it may be
+    kept, logged or raised with, whatever happens to the request."""
+
+    SECRETS = (
+        "Pat Example",
+        "1 Example Street",
+        "Exampletown 9999",
+        "5550001",
+        "ACC-7777777",
+        "premise-77",
+        "pat@example.com",
+    )
+    BODY = {
+        **BILL,
+        "CustomerName": "Pat Example",
+        "PremiseAddress": "1 Example Street, Exampletown 9999",
+        "Address": {"Line1": "1 Example Street", "City": "Exampletown 9999"},
+        "AccountNumber": "ACC-7777777",
+        "BusinessPartner": "5550001",
+        "PremiseId": "premise-77",
+        "Email": "pat@example.com",
+        "VariableCharges": [
+            *BILL["VariableCharges"],
+            charge("Pat Example at 1 Example Street", "x"),
+        ],
+    }
+
+    def assert_nothing_kept(self, client, caplog, error=None):
+        for value in everything_reachable(client):
+            if isinstance(value, str):
+                for secret in self.SECRETS[:3] + self.SECRETS[4:]:
+                    assert secret not in value
+        ours = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("custom_components.contact_energy")
+        ]
+        if error is not None:
+            ours += [repr(error), str(error), repr(error.__cause__)]
+        for text in ours:
+            for secret in self.SECRETS:
+                assert secret not in text
+        # Libraries log request URLs at DEBUG level, which carry the ids
+        # (as for every usage request); never the response.
+        for record in caplog.records:
+            for secret in self.SECRETS[:3] + self.SECRETS[4:]:
+                assert secret not in record.getMessage()
+
+    def test_a_good_bill(self, client, billed, caplog):
+        caplog.set_level("DEBUG")
+        billed.mock.get(BILL_URL, json=self.BODY)
+
+        bill = client.fetch_bill_details()
+
+        assert bill.peak_rate == pytest.approx(0.327)
+        for value in everything_reachable(bill):
+            assert not isinstance(value, str)
+        self.assert_nothing_kept(client, caplog)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status_code": 500, "json": BODY},
+            {"status_code": 200, "json": [BODY]},
+            {"status_code": 200, "text": "<html>Pat Example, 1 Example Street"},
+            {"exc": requests.ConnectionError("Pat Example 1 Example Street")},
+        ],
+    )
+    def test_a_failed_bill(self, client, billed, caplog, kwargs):
+        caplog.set_level("DEBUG")
+        billed.mock.get(BILL_URL, **kwargs)
+
+        with pytest.raises(CannotConnect) as err:
+            client.fetch_bill_details()
+
+        assert err.value.args == ()
+        assert err.value.__cause__ is None
+        self.assert_nothing_kept(client, caplog, err.value)
+
+    def test_accounts_endpoint_is_never_called(self, client, billed):
+        billed.mock.get(BILL_URL, json=self.BODY)
+        client.fetch_bill_details()
+        assert not [r for r in billed.mock.request_history if "/accounts" in r.path]
