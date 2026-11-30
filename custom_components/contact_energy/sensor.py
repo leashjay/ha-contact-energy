@@ -72,10 +72,7 @@ class ContactEnergyUsageSensor(
 
     @property
     def available(self) -> bool:
-        """Return False while the last update, or for gas the last gas refresh, failed.
-
-        A gas failure doesn't fail the update, so electricity carries on.
-        """
+        """Return False if the last update failed, or for gas the last gas refresh."""
         if self._fuel == "gas" and self.coordinator.gas_unavailable:
             return False
         return super().available

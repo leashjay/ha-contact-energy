@@ -237,8 +237,6 @@ class TestSetup:
     async def test_no_account_later_keeps_the_regular_updates(
         self, hass, client, freezer
     ):
-        """After setup, HA logs a ConfigEntryError once and keeps updating,
-        so the integration recovers by itself if the account comes back."""
         entry = make_entry(hass)
         await setup(hass, entry)
         await hass.async_block_till_done(wait_background_tasks=True)
@@ -277,8 +275,6 @@ class TestSetup:
         assert hass.states.get("sensor.contact_energy_usage").state == STATE_UNAVAILABLE
 
     async def test_gas_sensor_is_unavailable_while_gas_fails(self, hass, client):
-        """A gas failure doesn't fail the update, so electricity stays
-        available; the gas entity reflects gas on its own."""
         entry = make_entry(hass, options={"enable_gas": True})
         await setup(hass, entry)
         gas, electricity = (

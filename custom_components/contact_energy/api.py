@@ -88,7 +88,7 @@ class ContactEnergyClient:
         # the Contact account, so this client never tries again; Home
         # Assistant creates a new client after the user re-enters it.
         self._credentials_refused = False
-        # Whether a rejected API key has been logged as a warning yet.
+        # Set once a rejected API key has been logged as a warning.
         self._api_key_warned = False
         self._api_key = API_KEYS[0]
         self._lock = threading.Lock()
@@ -187,8 +187,6 @@ class ContactEnergyClient:
                 # The gateway accepted this key; keep using it.
                 self._api_key = key
                 break
-            # Warned once per client: if the gateway rejects both keys, every
-            # sign-in would otherwise log it again.
             log = _LOGGER.debug if self._api_key_warned else _LOGGER.warning
             log("Contact Energy's API rejected the API key; trying another")
             self._api_key_warned = True
@@ -257,10 +255,8 @@ class ContactEnergyClient:
         except ValueError:
             _LOGGER.debug("Failed to fetch customer accounts: unexpected response")
             raise CannotConnect from None
-        # Only a well-formed answer listing no account, or an account with no
-        # contract, means there's nothing to set up (setup then stops rather
-        # than retrying). Any other shape may be a fault at Contact's end, so
-        # it's treated like an unreachable API and tried again.
+        # An empty account or contract list is NoAccount; any other unexpected
+        # shape is CannotConnect, so it's retried.
         accounts = data.get("accounts") if isinstance(data, dict) else None
         if not isinstance(accounts, list):
             _LOGGER.debug("Failed to fetch customer accounts: unexpected response")

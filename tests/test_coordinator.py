@@ -483,8 +483,6 @@ class TestErrors:
 
     @pytest.mark.parametrize("where", ["sign_in", TODAY - timedelta(days=1)])
     async def test_no_account_is_a_config_entry_error(self, hass, where):
-        """Contact answered and the login has no usable account: retrying
-        won't change that, so setup stops instead of retrying for ever."""
         client = FakeClient(gas=True)
         client.errors[where] = NoAccount()
         with pytest.raises(ConfigEntryError):
@@ -510,8 +508,6 @@ class TestErrors:
         assert "Gas usage is unavailable" in caplog.text
 
     async def test_gas_failure_is_logged_once_and_recovery_once(self, hass, caplog):
-        """Silver's log-when-unavailable: once when gas becomes unavailable,
-        once when it's back, not at every update in between."""
         client = FakeClient(gas=True)
         client.errors["gas"] = CannotConnect()
         coordinator = make_coordinator(hass, client, usage_days=1, enable_gas=True)

@@ -180,7 +180,6 @@ class TestSignIn:
         ids=["no account", "no contract"],
     )
     def test_a_login_with_nothing_to_set_up_is_no_account(self, client, contact, body):
-        """A well-formed answer: setup stops rather than retrying."""
         contact.mock.get(CUSTOMER, json=body)
         with pytest.raises(NoAccount):
             client.sign_in()
@@ -201,8 +200,6 @@ class TestSignIn:
         ],
     )
     def test_a_misshapen_answer_is_cannot_connect(self, client, contact, body):
-        """It may be a fault at Contact's end, so it's tried again rather than
-        stopping setup for an account the setup flow already found."""
         contact.mock.get(CUSTOMER, json=body)
         with pytest.raises(CannotConnect):
             client.sign_in()
@@ -469,9 +466,6 @@ class TestFetchHourlyUsage:
         ],
     )
     def test_failures_are_only_debug_logs(self, client, contact, caplog, url, kwargs):
-        """Silver's log-when-unavailable: the coordinator logs once when
-        Contact becomes unavailable and once when it's back, so a failed
-        request mustn't log at every update as well."""
         if url == "usage":
             client.sign_in()
             contact.mock.post(usage_url(2), **kwargs)
@@ -489,7 +483,6 @@ class TestFetchHourlyUsage:
         assert [r for r in caplog.records if r.levelno > logging.DEBUG] == []
 
     def test_a_rejected_api_key_is_warned_once(self, client, contact, caplog):
-        """If the gateway rejects both keys, every sign-in would log it."""
         contact.mock.post(LOGIN, status_code=403)
         for _ in range(3):
             with pytest.raises(CannotConnect):
