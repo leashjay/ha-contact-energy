@@ -88,6 +88,8 @@ class ContactEnergyClient:
         # the Contact account, so this client never tries again; Home
         # Assistant creates a new client after the user re-enters it.
         self._credentials_refused = False
+        # Whether a rejected API key has been logged as a warning yet.
+        self._api_key_warned = False
         self._api_key = API_KEYS[0]
         self._lock = threading.Lock()
 
@@ -185,7 +187,11 @@ class ContactEnergyClient:
                 # The gateway accepted this key; keep using it.
                 self._api_key = key
                 break
-            _LOGGER.warning("Contact Energy's API rejected the API key; trying another")
+            # Warned once per client: if the gateway rejects both keys, every
+            # sign-in would otherwise log it again.
+            log = _LOGGER.debug if self._api_key_warned else _LOGGER.warning
+            log("Contact Energy's API rejected the API key; trying another")
+            self._api_key_warned = True
         # Contact answers a wrong email or password with 401. Anything else
         # (400, 403 from its gateway, 429, 5xx) says nothing about the password.
         if response.status_code == requests.codes.unauthorized:
@@ -251,17 +257,32 @@ class ContactEnergyClient:
         except ValueError:
             _LOGGER.debug("Failed to fetch customer accounts: unexpected response")
             raise CannotConnect from None
-        try:
-            account = data["accounts"][0]
-            account_id = account["id"]
-            contracts = account["contracts"]
-            first = contracts[0]["contractId"]
-        except KeyError, IndexError, TypeError:
-            _LOGGER.debug("Customer has no usable account or contract")
-            raise NoAccount from None
-        if account_id in (None, "") or first in (None, ""):
-            _LOGGER.debug("Customer has no usable account or contract")
+        # Only a well-formed answer listing no account, or an account with no
+        # contract, means there's nothing to set up (setup then stops rather
+        # than retrying). Any other shape may be a fault at Contact's end, so
+        # it's treated like an unreachable API and tried again.
+        accounts = data.get("accounts") if isinstance(data, dict) else None
+        if not isinstance(accounts, list):
+            _LOGGER.debug("Failed to fetch customer accounts: unexpected response")
+            raise CannotConnect
+        if not accounts:
+            _LOGGER.debug("Customer has no account")
             raise NoAccount
+        account = accounts[0]
+        contracts = account.get("contracts") if isinstance(account, dict) else None
+        if not isinstance(contracts, list):
+            _LOGGER.debug("Failed to fetch customer accounts: unexpected response")
+            raise CannotConnect
+        if not contracts:
+            _LOGGER.debug("Customer's account has no contract")
+            raise NoAccount
+        account_id = account.get("id")
+        first = (
+            contracts[0].get("contractId") if isinstance(contracts[0], dict) else None
+        )
+        if account_id in (None, "") or first in (None, ""):
+            _LOGGER.debug("Failed to fetch customer accounts: unexpected response")
+            raise CannotConnect
         ids = [
             str(c["contractId"])
             for c in contracts
@@ -324,7 +345,7 @@ class ContactEnergyClient:
         if (
             response.status_code >= 500 or response.status_code in _AUTH_REJECTED
         ) and _age(session) > TOKEN_JUST_ISSUED:
-            _LOGGER.info(
+            _LOGGER.debug(
                 "Usage request returned HTTP %s; signing in again and retrying",
                 response.status_code,
             )

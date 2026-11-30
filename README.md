@@ -63,7 +63,12 @@ Download `contact_energy.zip` from the [latest release](https://github.com/leash
 
 ### Beta versions
 
-Changes that need testing on real accounts are sometimes released as a beta first (versions like `2.3.0b1`). Betas are offered only if you opt in: turn on **Pre-release** under **Settings → Marketplace → Contact Energy** (in HACS: **⋮ → Redownload → Show beta versions**). **Back up Home Assistant before installing one.** To go back, turn the option off and reinstall the latest release; a beta that changed how settings are stored may need the backup restored or settings entered again. Report anything odd on the beta's pull request or in an issue.
+Changes that need testing on real accounts are sometimes released as a beta first (versions like `2.3.0b1`). Betas are offered only if you opt in:
+
+- **Marketplace:** Contact Energy has a **Pre-release** switch among its configuration entities (under **Settings → Devices & services → Marketplace**, on the Contact Energy entry). It's disabled until you enable it: enable it, then turn it on.
+- **HACS:** **⋮ → Redownload**, turn on **Show beta versions**, and pick the beta.
+
+**Back up Home Assistant before installing one.** Turning the option off again doesn't take you back: you stay on the beta until a newer release comes out. To go back sooner, reinstall the latest release (in HACS, **⋮ → Redownload** and pick it; otherwise [manually](#manually)), or restore the backup. A beta that changed how settings are stored may need the backup restored or settings entered again. Report anything odd on the beta's pull request or in an issue.
 
 ## Setup
 
@@ -174,7 +179,7 @@ Older versions also had a "Contact Energy Usage" sensor with a `total` state cla
 ## Remove
 
 1. Go to **Settings → Devices & services → Contact Energy**, open the **⋮ menu** and select **Delete**. This stops all requests to Contact Energy and deletes the saved email address and password. To stop it for a while instead, select **Disable**; nothing runs until you enable it again.
-2. Your usage history stays in Home Assistant's long-term statistics, so past days stay in the Energy Dashboard. To delete it too, remove the Contact Energy sources from **Settings → Dashboards → Energy**, then delete the `contact_energy:` statistics under **Developer tools → Statistics**.
+2. Your usage history stays in Home Assistant's long-term statistics, so past days stay in the Energy Dashboard. To stop showing it, remove the Contact Energy sources from **Settings → Dashboards → Energy**. The `contact_energy:` statistics themselves stay in Home Assistant's database: Home Assistant only offers to delete statistics it reports a problem with under **Developer tools → Statistics**.
 3. To remove the code, uninstall **Contact Energy** under **Settings → Marketplace** (or in HACS), or delete `/config/custom_components/contact_energy/` if you installed it manually, then restart Home Assistant.
 
 ## Troubleshooting

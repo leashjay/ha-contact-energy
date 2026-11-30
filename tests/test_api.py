@@ -176,20 +176,35 @@ class TestSignIn:
 
     @pytest.mark.parametrize(
         "body",
+        [{"accounts": []}, {"accounts": [{"id": 1, "contracts": []}]}],
+        ids=["no account", "no contract"],
+    )
+    def test_a_login_with_nothing_to_set_up_is_no_account(self, client, contact, body):
+        """A well-formed answer: setup stops rather than retrying."""
+        contact.mock.get(CUSTOMER, json=body)
+        with pytest.raises(NoAccount):
+            client.sign_in()
+
+    @pytest.mark.parametrize(
+        "body",
         [
-            {"accounts": []},
             {},
-            {"accounts": [{"id": 1, "contracts": []}]},
+            {"accounts": None},
+            {"accounts": ["x"]},
             {"accounts": [{"id": 1}]},
             {"accounts": [{"contracts": [{"contractId": 2}]}]},
             {"accounts": [{"id": 1, "contracts": [{"contractId": None}]}]},
+            {"accounts": [{"id": 1, "contracts": ["x"]}]},
             {"accounts": [{"id": None, "contracts": [{"contractId": 2}]}]},
             [],
+            None,
         ],
     )
-    def test_no_usable_account_is_no_account(self, client, contact, body):
+    def test_a_misshapen_answer_is_cannot_connect(self, client, contact, body):
+        """It may be a fault at Contact's end, so it's tried again rather than
+        stopping setup for an account the setup flow already found."""
         contact.mock.get(CUSTOMER, json=body)
-        with pytest.raises(NoAccount):
+        with pytest.raises(CannotConnect):
             client.sign_in()
 
     def test_integer_ids_become_strings(self, client, contact):
@@ -472,6 +487,18 @@ class TestFetchHourlyUsage:
                 client.sign_in()
 
         assert [r for r in caplog.records if r.levelno > logging.DEBUG] == []
+
+    def test_a_rejected_api_key_is_warned_once(self, client, contact, caplog):
+        """If the gateway rejects both keys, every sign-in would log it."""
+        contact.mock.post(LOGIN, status_code=403)
+        for _ in range(3):
+            with pytest.raises(CannotConnect):
+                client.sign_in()
+
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert [r.getMessage() for r in warnings] == [
+            "Contact Energy's API rejected the API key; trying another"
+        ]
 
     def test_network_error_text_is_not_logged(self, client, contact, caplog):
         contact.mock.post(usage_url(2), exc=requests.ConnectionError("https://secret"))
