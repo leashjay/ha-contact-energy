@@ -1,8 +1,8 @@
 name: Release
 
 # Push a version tag (git tag v2.2.0 && git push origin v2.2.0) to release.
-# A tag with an rc suffix (v2.3.0rc1) makes a pre-release from a branch, which
-# only people who turn on Pre-release for the integration are offered.
+# A tag with a b suffix (v2.3.0b1) makes a beta: a pre-release built from a
+# branch, offered only to people who turn on beta/pre-release versions.
 # The zip is attached while the release is still a draft, then the release is
 # published, so this works with GitHub's immutable releases turned on.
 on:
@@ -35,14 +35,14 @@ jobs:
           # so a tag name can't inject shell commands.
           TAG: ${{ github.ref_name }}
         run: |
-          # Tags are v2.2.0 or v2.3.0rc1; the manifest wants 2.2.0 or 2.3.0rc1.
+          # Tags are v2.2.0 or v2.3.0b1; the manifest wants 2.2.0 or 2.3.0b1.
           VERSION="${TAG#v}"
           if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+rc[0-9]+$ ]]; then
+          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+b[0-9]+$ ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCHrcN" >&2
+            echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCHbN" >&2
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -53,7 +53,7 @@ jobs:
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             if [ -z "$(git branch -r --contains "$GITHUB_SHA")" ]; then
-              echo "::error::The tagged commit isn't on any branch. Pre-releases are made from a pushed branch, usually an open pull request's."
+              echo "::error::The tagged commit isn't on any branch. Betas are made from a pushed branch, usually an open pull request's."
               exit 1
             fi
           elif ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -89,7 +89,7 @@ jobs:
               --prerelease="$PRERELEASE" --repo "$GITHUB_REPOSITORY"
           fi
           if [ "$PRERELEASE" = "true" ]; then
-            # A pre-release must never become the "latest" release users are offered.
+            # A beta must never become the "latest" release everyone is offered.
             gh release edit "$TAG" --draft=false --latest=false --repo "$GITHUB_REPOSITORY"
           else
             gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
