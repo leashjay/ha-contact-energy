@@ -287,6 +287,7 @@ class TestRefreshElectricity:
                 (midnight + timedelta(hours=1), 99.0),
                 (midnight + timedelta(hours=2), 3.0),
                 (midnight + timedelta(hours=9), 4.5),
+                (midnight + timedelta(hours=10), 6.0),
             ],
         )
         client = FakeClient()
@@ -294,8 +295,9 @@ class TestRefreshElectricity:
 
         await make_coordinator(hass, client, usage_days=1)._async_update_data()
 
-        # An hour after the last point (not published by Contact yet) keeps
-        # its recorded usage, 1.5 over the row before it, on the new total.
+        # Hours after the last point (not published by Contact yet) keep
+        # their recorded usage on the new total: none for the first, whose
+        # row before is being rewritten, then 1.5.
         assert_rows(
             await recorded(hass, KWH_STATISTIC_ID),
             [(midnight - timedelta(hours=1), 10.0)]
@@ -304,7 +306,8 @@ class TestRefreshElectricity:
                 {
                     midnight: 1.0,
                     midnight + timedelta(hours=5): 2.0,
-                    midnight + timedelta(hours=9): 1.5,
+                    midnight + timedelta(hours=9): 0.0,
+                    midnight + timedelta(hours=10): 1.5,
                 },
                 base=10.0,
             ),
@@ -322,10 +325,11 @@ class TestRefreshElectricity:
     )
     async def test_a_middle_day_contact_returns_nothing_for(self, hass, middle, total):
         """An empty answer says nothing about the day, so its recorded usage
-        is kept; hours with a value of 0 say it had none."""
+        is kept; hours with a value of 0 say it had none. (Usage at noon: a
+        kept day's first hour is measured from a rewritten row, so counts 0.)"""
         client = FakeClient()
         days = days_back(RECENT_DAYS)
-        client.hourly = daily(*days, value="3.0")
+        client.hourly = {d: [hour_point(d, 12, "3.0")] for d in days}
         coordinator = make_coordinator(hass, client, usage_days=RECENT_DAYS)
         await coordinator._async_update_data()
 
@@ -921,14 +925,15 @@ class TestOutages:
         await filling(hass, client, usage_days=90)._async_update_data()
 
         assert client.days == days
-        # The day of the newest recorded hour returned nothing: it keeps its
-        # recorded usage (50 since nothing before it), every hour written.
+        # The day of the newest recorded hour returned nothing, so keeps its
+        # recorded usage: but 50 kWh in one hour (with nothing before it) is
+        # more than any real hour, so it counts as none.
         late = contact_midnight(last_day) + timedelta(hours=23)
         assert_rows(
             await recorded(hass, KWH_STATISTIC_ID),
             every_hour(
                 contact_midnight(last_day),
-                {late: 50.0} | {contact_midnight(d): 1.0 for d in days[1:]},
+                {late: 0.0} | {contact_midnight(d): 1.0 for d in days[1:]},
             ),
         )
 

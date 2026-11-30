@@ -34,6 +34,7 @@ from custom_components.contact_energy.statistics import (
     currency_of,
     electricity_statistics,
     has_usage_data,
+    kept_change_caps,
     kept_changes,
     parse_gas_points,
     parse_hourly_points,
@@ -43,6 +44,11 @@ from .common import NZ
 from .conftest import HA_FIXTURES
 
 ZERO = {KWH_STATISTIC_ID: 0.0, DOLLAR_STATISTIC_ID: 0.0, OFFPEAK_KWH_STATISTIC_ID: 0.0}
+CAPS = {
+    KWH_STATISTIC_ID: 10.0,
+    DOLLAR_STATISTIC_ID: 5.0,
+    OFFPEAK_KWH_STATISTIC_ID: 10.0,
+}
 
 
 def point(value, offpeak="0.12", dollars="0.10", date="2026-05-01T00:00:00.000+1200"):
@@ -282,10 +288,61 @@ class TestKeptUsage:
         rows = {
             KWH_STATISTIC_ID: [(t[0], 11.0), (t[1], 9.0), (t[2], 12.0), (t[3], 13.0)]
         }
-        changes = kept_changes(
-            rows, {KWH_STATISTIC_ID: 10.0}, lambda start: start != t[3]
+        changes, implausible = kept_changes(
+            rows, {KWH_STATISTIC_ID: 10.0}, lambda start: start != t[3], CAPS
         )
         assert changes == {KWH_STATISTIC_ID: {t[0]: 1.0, t[1]: 0.0, t[2]: 3.0}}
+        assert implausible == set()
+
+    def test_no_change_measured_from_a_row_being_rewritten(self):
+        """A drop on a rewritten day then the jump back on a kept day: the
+        jump isn't usage."""
+        t = [datetime(2026, 5, 1, h, tzinfo=UTC) for h in range(4)]
+        rows = {KWH_STATISTIC_ID: [(t[0], 5.0), (t[1], 6.0), (t[2], 8.0), (t[3], 9.0)]}
+        changes, _ = kept_changes(
+            rows, {KWH_STATISTIC_ID: 0.0}, lambda start: start >= t[2], CAPS
+        )
+        assert changes == {KWH_STATISTIC_ID: {t[2]: 0.0, t[3]: 1.0}}
+
+    @pytest.mark.parametrize(
+        ("statistic_id", "cap"),
+        [
+            (KWH_STATISTIC_ID, 12.0),
+            (DOLLAR_STATISTIC_ID, 5.0),
+            (OFFPEAK_KWH_STATISTIC_ID, 10.0),
+        ],
+    )
+    def test_jumps_above_the_cap_count_as_none(self, statistic_id, cap):
+        t = [datetime(2026, 5, 1, h, tzinfo=UTC) for h in range(3)]
+        rows = {
+            statistic_id: [(t[0], cap), (t[1], 2 * cap + 0.01), (t[2], 2 * cap + 1)]
+        }
+        caps = kept_change_caps(
+            parse_hourly_points([point("4.0", offpeak="0.5", dollars="0.80")])
+        )
+        assert caps[statistic_id] == cap
+        changes, implausible = kept_changes(
+            rows, {statistic_id: 0.0}, lambda start: True, caps
+        )
+        assert changes[statistic_id][t[0]] == cap
+        assert changes[statistic_id][t[1]] == 0.0
+        assert changes[statistic_id][t[2]] == pytest.approx(0.99)
+        assert implausible == {t[1]}
+
+    def test_caps_are_three_times_the_largest_hour_or_the_floor(self):
+        points = parse_hourly_points(
+            [point("7.0", offpeak="4.0", dollars="2.50"), point("1.0")]
+        )
+        assert kept_change_caps(points) == {
+            KWH_STATISTIC_ID: 21.0,
+            DOLLAR_STATISTIC_ID: 7.5,
+            OFFPEAK_KWH_STATISTIC_ID: 12.0,
+        }
+        assert kept_change_caps([]) == {
+            KWH_STATISTIC_ID: 10.0,
+            DOLLAR_STATISTIC_ID: 5.0,
+            OFFPEAK_KWH_STATISTIC_ID: 10.0,
+        }
 
     def test_kept_hours_extend_every_statistic(self):
         raw = [nz_point((2026, 5, 1, 0), "1.0", offpeak="0.00")]

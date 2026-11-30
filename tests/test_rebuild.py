@@ -48,8 +48,8 @@ WINDOW_START = contact_midnight(DAYS[0])
 BEFORE = WINDOW_START - timedelta(hours=1)
 BASELINES = {KWH_STATISTIC_ID: 100.0, DOLLAR_STATISTIC_ID: 40.0}
 BASELINES[OFFPEAK_KWH_STATISTIC_ID] = 7.0
-# A row after the last hour Contact has (yesterday 12:00), 1.5 kWh over the
-# row recorded before it: kept, moved onto the rebuilt total.
+# A row after the last hour Contact has (yesterday 12:00). Its row before is
+# being rewritten, so the change between them means nothing: it adds 0.
 TAIL = (contact_midnight(DAYS[-1]) + timedelta(hours=20), 71.5)
 
 
@@ -155,9 +155,7 @@ class TestRebuild:
         usage = expected_usage()
         for statistic_id in ELECTRICITY:
             # All three statistics run to the kept hour.
-            usage[statistic_id][TAIL[0]] = (
-                1.5 if statistic_id == KWH_STATISTIC_ID else 0
-            )
+            usage[statistic_id][TAIL[0]] = 0.0
             expected = [(BEFORE, BASELINES[statistic_id])] + every_hour(
                 WINDOW_START, usage[statistic_id], BASELINES[statistic_id]
             )
@@ -198,8 +196,130 @@ class TestRebuild:
         await assert_never_drops(hass)
         assert (
             f"Contact Energy returned nothing for {DAYS[1]}, so the usage already "
-            "recorded for them was kept (without any drops)."
+            "recorded for them was kept, without any drops."
         ) in notify.async_create.call_args.args[1]
+
+    @pytest.mark.parametrize(("drop", "jump"), [(100.0, 103.0), (4.0, 6.0)])
+    async def test_a_drop_then_a_jump_onto_an_empty_day_adds_nothing(
+        self, hass, drop, jump
+    ):
+        """An older version wrote a day from a low baseline (a drop) and the
+        next day carried on from the right total (a jump). With that next
+        day empty at Contact, the jump mustn't count as usage."""
+        right = 100.0 + 3.0  # BEFORE, then DAYS[0]'s usage
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [
+                (BEFORE, 100.0),
+                (at(0, 0), 101.0),
+                (at(0, 12), right),
+                (at(1, 0), right - drop),
+                (at(1, 12), right - drop + 2.0),
+                (at(2, 0), right - drop + 2.0 + jump),
+                (at(2, 12), right - drop + 2.0 + jump + 2.0),
+            ],
+        )
+        client = contact_with_usage()
+        client.hourly[DAYS[2]] = []
+
+        with patch.object(history_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        # True usage is 3 kWh a day; only the kept day's first hour (1 kWh at
+        # most) may be lost.
+        total = (await recorded(hass, KWH_STATISTIC_ID))[-1][1]
+        assert 130.0 - 1.0 <= total <= 130.0
+        assert total == 129.0
+        await assert_never_drops(hass)
+        assert "left out" not in notify.async_create.call_args.args[1]
+
+    async def test_a_big_real_hour_on_an_empty_day_is_kept(self, hass):
+        """An electric car charging: under the cap (10 kWh here, as
+        Contact's largest hour is 2 kWh), so it counts."""
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [(BEFORE, 100.0), (at(4, 0), 109.0), (at(4, 1), 109.0), (at(4, 2), 118.5)],
+        )
+        client = contact_with_usage()
+        client.hourly[DAYS[4]] = []
+
+        with patch.object(history_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        rows = dict(await recorded(hass, KWH_STATISTIC_ID))
+        assert rows[at(4, 2)] - rows[at(4, 1)] == pytest.approx(9.5)
+        assert "left out" not in notify.async_create.call_args.args[1]
+
+    @pytest.mark.parametrize(
+        ("statistic_id", "jump", "real"),
+        [
+            (KWH_STATISTIC_ID, 40.0, 1.5),
+            (DOLLAR_STATISTIC_ID, 6.0, 0.4),
+            (OFFPEAK_KWH_STATISTIC_ID, 11.0, 1.0),
+        ],
+    )
+    async def test_a_jump_above_the_cap_is_left_out_and_reported(
+        self, hass, statistic_id, jump, real
+    ):
+        base = BASELINES[statistic_id]
+        await record(
+            hass,
+            statistic_id,
+            [
+                (BEFORE, base),
+                (at(4, 1), base + 3.0),
+                (at(4, 2), base + 3.0 + real),
+                (at(4, 3), base + 3.0 + real + jump),
+            ],
+        )
+        client = contact_with_usage()
+        client.hourly[DAYS[4]] = []
+
+        with patch.object(history_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        rows = dict(await recorded(hass, statistic_id))
+        assert rows[at(4, 2)] - rows[at(4, 1)] == pytest.approx(real)
+        assert rows[at(4, 3)] == pytest.approx(rows[at(4, 2)])
+        assert (
+            " 1 recorded hour(s) kept from before jumped by more than any real hour "
+            "and were left out; check those days in the Energy Dashboard."
+        ) in notify.async_create.call_args.args[1]
+        await assert_never_drops(hass)
+
+    async def test_hours_after_the_last_point_follow_the_same_rules(self, hass):
+        """Contact has yesterday only to noon; rows recorded after it keep
+        their usage, but not the jump from the rewritten noon row, nor one
+        above the cap."""
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [
+                (BEFORE, 100.0),
+                (at(9, 12), 50.0),
+                (at(9, 13), 60.0),
+                (at(9, 14), 61.0),
+                (at(9, 15), 91.0),
+                (at(9, 16), 92.5),
+            ],
+        )
+        client = contact_with_usage()
+
+        with patch.object(history_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        rows = dict(await recorded(hass, KWH_STATISTIC_ID))
+        at_noon = rows[at(9, 12)]
+        assert at_noon == 130.0
+        assert [rows[at(9, h)] - at_noon for h in (13, 14, 15, 16)] == pytest.approx(
+            [0.0, 1.0, 1.0, 2.5]
+        )
+        assert (
+            " 1 recorded hour(s) kept from before"
+            in (notify.async_create.call_args.args[1])
+        )
 
     async def test_an_empty_day_with_nothing_recorded_stays_flat(self, hass):
         await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0)])

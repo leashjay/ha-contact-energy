@@ -118,6 +118,8 @@ class HistoryMixin:
         self._failed_before_any_day = False
         self._kept_days: list[date] = []
         self._last_data_day: date | None = None
+        # Kept hours left out of the last write as implausible jumps.
+        self._implausible_hours = 0
 
     async def async_load_history(self) -> None:
         """Run after setup, in the background: load or catch up on history.
@@ -245,7 +247,13 @@ class HistoryMixin:
                 listed = f"{len(kept)} days from {kept[0]} to {kept[-1]}"
             message += (
                 f" Contact Energy returned nothing for {listed}, so the usage "
-                "already recorded for them was kept (without any drops)."
+                "already recorded for them was kept, without any drops."
+            )
+        if hours := self._implausible_hours:
+            message += (
+                f" {hours} recorded hour(s) kept from before jumped by more than "
+                "any real hour and were left out; check those days in the "
+                "Energy Dashboard."
             )
         if not chosen and await async_last_recorded_before(
             self.hass, KWH_STATISTIC_ID, contact_midnight(first_day)

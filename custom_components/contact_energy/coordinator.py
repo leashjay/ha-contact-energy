@@ -52,6 +52,7 @@ from .statistics import (
     currency_of,
     electricity_statistics,
     has_usage_data,
+    kept_change_caps,
     kept_changes,
     parse_gas_points,
     parse_hourly_points,
@@ -181,6 +182,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
         self._failed_day = None
         self._failed_before_any_day = False
         self._kept_days = []
+        self._implausible_hours = 0
         self._last_data_day = None
         raw: list[dict[str, Any]] = []
         fetched: list[date] = []
@@ -278,8 +280,10 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
         Hours Contact gave nothing for keep their recorded usage, moved onto
         the new totals: the days in empty_days (an empty answer may be a
         fault at Contact's end, or a month it no longer serves), and the
-        hours after the last point (not published yet). A recorded drop
-        counts as no usage. Hours with nothing recorded either stay flat.
+        hours after the last point (not published yet). Drops, changes
+        measured from a row being rewritten, and implausible jumps count
+        as no usage (see kept_changes). Hours with nothing recorded either
+        stay flat.
 
         The totals continue from what was recorded before the earliest hour
         actually written, not from a computed window start: points carry their
@@ -301,7 +305,10 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
                 or start.astimezone(CONTACT_TIME_ZONE).date() in empty_days
             )
 
-        kept = kept_changes(recorded, baselines, keep)
+        kept, implausible = kept_changes(
+            recorded, baselines, keep, kept_change_caps(points)
+        )
+        self._implausible_hours = len(implausible)
         self._kept_days = sorted(
             {
                 start.astimezone(CONTACT_TIME_ZONE).date()

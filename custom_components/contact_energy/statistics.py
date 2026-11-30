@@ -205,28 +205,77 @@ def electricity_statistics(
     )
 
 
+# Smallest cap on one kept hour's change, per statistic, for when Contact's
+# hours in the same run were all small: about the most a home can use in an
+# hour (kWh), and what that might cost.
+KEPT_CHANGE_FLOORS = {
+    KWH_STATISTIC_ID: 10.0,
+    DOLLAR_STATISTIC_ID: 5.0,
+    OFFPEAK_KWH_STATISTIC_ID: 10.0,
+}
+
+
+def kept_change_caps(points: Iterable[HourlyPoint]) -> dict[str, float]:
+    """Return the largest believable change for one kept hour, per statistic.
+
+    Older versions could write a drop followed by a jump back up; a jump
+    left after the drop is gone would count usage twice. A real hour (an
+    electric car charging, say) is rarely more than three times the
+    largest hour Contact returned in the same run, so anything above that,
+    or above the floor if that's higher, is taken to be such a jump.
+    """
+    largest = dict.fromkeys(KEPT_CHANGE_FLOORS, 0.0)
+    for p in points:
+        largest[KWH_STATISTIC_ID] = max(largest[KWH_STATISTIC_ID], p.kwh)
+        if p.dollars is not None:
+            largest[DOLLAR_STATISTIC_ID] = max(largest[DOLLAR_STATISTIC_ID], p.dollars)
+        largest[OFFPEAK_KWH_STATISTIC_ID] = max(
+            largest[OFFPEAK_KWH_STATISTIC_ID], p.offpeak_kwh
+        )
+    return {
+        statistic_id: max(3 * largest[statistic_id], floor)
+        for statistic_id, floor in KEPT_CHANGE_FLOORS.items()
+    }
+
+
 def kept_changes(
     rows: dict[str, list[tuple[datetime, float]]],
     baselines: dict[str, float],
     keep: Callable[[datetime], bool],
-) -> dict[str, dict[datetime, float]]:
+    caps: dict[str, float],
+) -> tuple[dict[str, dict[datetime, float]], set[datetime]]:
     """Return each statistic's recorded change for the hours `keep` selects.
 
     rows are each statistic's recorded (start, sum) rows in time order, and
     baselines the sums recorded before the first of them. A change is a
-    row's sum less the row before it. A negative change is counted as 0:
-    usage can't go down, so a drop is a fault left by an older version.
+    row's sum less the row before it, counted as 0 when:
+
+    - it is negative: usage can't go down, so a drop is a fault left by an
+      older version;
+    - the row before it is one being rewritten from Contact's data: the two
+      totals don't belong to the same series, so their difference means
+      nothing (at most one hour's usage is lost at each such boundary);
+    - it is above the statistic's cap (see kept_change_caps).
+
+    Also returns the hours left out for being above a cap.
     """
     changes: dict[str, dict[datetime, float]] = {}
+    implausible: set[datetime] = set()
     for statistic_id, statistic_rows in rows.items():
         previous = baselines[statistic_id]
+        previous_kept = True
         kept: dict[datetime, float] = {}
         for start, total in statistic_rows:
-            if keep(start):
-                kept[start] = max(0.0, total - previous)
-            previous = total
+            kept_hour = keep(start)
+            if kept_hour:
+                change = max(0.0, total - previous) if previous_kept else 0.0
+                if change > caps[statistic_id]:
+                    implausible.add(start)
+                    change = 0.0
+                kept[start] = change
+            previous, previous_kept = total, kept_hour
         changes[statistic_id] = kept
-    return changes
+    return changes, implausible
 
 
 def _hours_between(first: datetime, last: datetime) -> list[datetime]:
