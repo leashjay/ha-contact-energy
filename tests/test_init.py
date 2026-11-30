@@ -142,6 +142,32 @@ class TestSetup:
 
         assert client.days
 
+    async def test_disabling_the_integration_stops_all_updates(
+        self, hass, client, freezer
+    ):
+        """Disabling the integration, not its sensors, is how a user stops it:
+        the entry unloads, the listener goes with it, and Contact isn't
+        contacted again."""
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        coordinator = entry.runtime_data
+        sign_ins = client.sign_in_calls
+
+        assert await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        client.days.clear()
+        freezer.tick(UPDATE_INTERVAL * 4)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        assert not coordinator._listeners
+        assert client.days == []
+        assert client.sign_in_calls == sign_ins
+
     async def test_electricity_sensor(self, hass):
         entry = make_entry(hass)
         await setup(hass, entry)
