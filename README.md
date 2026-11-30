@@ -126,6 +126,15 @@ When your gas price changes, record it with the date it applies from: **Configur
 ## Upgrading
 
 <details>
+<summary><b>To 2.3.0</b></summary>
+
+Your gas price moves into the new gas price schedule automatically, as one price applying from the start, so past months are costed as before. Add a gas price change in **Configure** when your price changes.
+
+Going back to 2.2.0 isn't clean. 2.2.0 doesn't read the schedule, so gas cost stops being written until you open **Configure** and enter your gas price again, and any dated price changes are lost (2.2.0 only knows a single price). If you then upgrade again, the single price becomes a schedule from the start again and you need to re-add your price changes. To return to exactly where you were, restore a Home Assistant backup made before upgrading.
+
+</details>
+
+<details>
 <summary><b>To 2.2.0</b></summary>
 
 Nothing to do. On the first start:
