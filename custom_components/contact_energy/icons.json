@@ -23,5 +23,10 @@
                 "default": "mdi:history"
             }
         }
+    },
+    "services": {
+        "rebuild_history": {
+            "service": "mdi:database-refresh"
+        }
     }
 }

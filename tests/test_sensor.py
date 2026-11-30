@@ -143,7 +143,9 @@ class TestSensors:
         assert amount.attributes["device_class"] == "monetary"
         assert amount.attributes["unit_of_measurement"] == "NZD"
         history = state(hass, "history_stored")
-        assert history.state == "1"
+        # All 3 fetched days: a refresh writes every hour of the days it
+        # fetches, including days Contact has no usage for.
+        assert history.state == "3"
         assert history.attributes["unit_of_measurement"] == "d"
 
     async def test_unknown_without_a_bill(self, hass, client):

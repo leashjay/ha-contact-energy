@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 import logging
 from typing import Any
 
@@ -133,25 +133,166 @@ def cumulative(
     return stats
 
 
-def electricity_statistics(
-    points: list[HourlyPoint], baselines: dict[str, float]
-) -> tuple[list[StatisticData], list[StatisticData], list[StatisticData]]:
-    """Return the running totals for kWh, cost and off-peak kWh.
+def has_usage_data(raw: Iterable[Any]) -> bool:
+    """Return whether a day's answer has any hour with a value, even zero.
 
-    Every hour counts towards kWh. An hour counts towards cost unless its
-    cost is missing (a free hour), and towards off-peak kWh only if part of
-    it was billed off-peak.
+    An empty answer, or one whose hours have no value at all, says nothing
+    about the day; hours with a value of 0 say it had no usage.
     """
-    kwh = cumulative(((p.start, p.kwh) for p in points), baselines[KWH_STATISTIC_ID])
-    dollars = cumulative(
-        ((p.start, p.dollars) for p in points if p.dollars is not None),
-        baselines[DOLLAR_STATISTIC_ID],
+    return any(
+        isinstance(point, dict) and point.get("value") not in (None, "")
+        for point in raw
     )
-    offpeak = cumulative(
-        ((p.start, p.offpeak_kwh) for p in points if p.offpeak_kwh > 0),
-        baselines[OFFPEAK_KWH_STATISTIC_ID],
+
+
+def electricity_statistics(
+    points: list[HourlyPoint],
+    baselines: dict[str, float],
+    first_hour: datetime | None = None,
+    kept: dict[str, dict[datetime, float]] | None = None,
+) -> tuple[list[StatisticData], list[StatisticData], list[StatisticData]]:
+    """Return the running totals for kWh, cost and off-peak kWh, for every hour.
+
+    There is a row for each statistic for every hour from first_hour (or
+    the earliest point, if that is earlier) to the last point or kept hour,
+    so rewriting a range replaces every row recorded in it: an hour without
+    usage, cost or off-peak kWh carries the total forward. Every hour's
+    usage counts towards kWh; its cost counts unless missing (a free hour),
+    and only the part billed off-peak counts towards off-peak kWh. kept adds
+    each statistic's recorded change for hours Contact gave nothing for.
+    """
+    if not points:
+        return [], [], []
+    kept = kept or {}
+    kwh_by_hour: dict[datetime, float] = {}
+    dollars_by_hour: dict[datetime, float] = {}
+    offpeak_by_hour: dict[datetime, float] = {}
+    for p in points:
+        kwh_by_hour[p.start] = kwh_by_hour.get(p.start, 0.0) + p.kwh
+        if p.dollars is not None:
+            dollars_by_hour[p.start] = dollars_by_hour.get(p.start, 0.0) + p.dollars
+        if p.offpeak_kwh > 0:
+            offpeak_by_hour[p.start] = offpeak_by_hour.get(p.start, 0.0) + p.offpeak_kwh
+    for statistic_id, by_hour in (
+        (KWH_STATISTIC_ID, kwh_by_hour),
+        (DOLLAR_STATISTIC_ID, dollars_by_hour),
+        (OFFPEAK_KWH_STATISTIC_ID, offpeak_by_hour),
+    ):
+        for hour, change in kept.get(statistic_id, {}).items():
+            by_hour[hour] = by_hour.get(hour, 0.0) + change
+    first = min(kwh_by_hour) if first_hour is None else min(first_hour, *kwh_by_hour)
+    last = max([*kwh_by_hour, *(h for changes in kept.values() for h in changes)])
+    hours = (
+        set(kwh_by_hour)
+        | set(dollars_by_hour)
+        | set(offpeak_by_hour)
+        | set(_hours_between(first, last))
     )
-    return kwh, dollars, offpeak
+    timeline = sorted(hours)
+    return (
+        cumulative(
+            ((h, kwh_by_hour.get(h, 0.0)) for h in timeline),
+            baselines[KWH_STATISTIC_ID],
+        ),
+        cumulative(
+            ((h, dollars_by_hour.get(h, 0.0)) for h in timeline),
+            baselines[DOLLAR_STATISTIC_ID],
+        ),
+        cumulative(
+            ((h, offpeak_by_hour.get(h, 0.0)) for h in timeline),
+            baselines[OFFPEAK_KWH_STATISTIC_ID],
+        ),
+    )
+
+
+# Smallest cap on one kept hour's change, per statistic, for when Contact's
+# hours in the same run were all small: about the most a home can use in an
+# hour (kWh), and what that might cost.
+KEPT_CHANGE_FLOORS = {
+    KWH_STATISTIC_ID: 10.0,
+    DOLLAR_STATISTIC_ID: 5.0,
+    OFFPEAK_KWH_STATISTIC_ID: 10.0,
+}
+
+
+def kept_change_caps(points: Iterable[HourlyPoint]) -> dict[str, float]:
+    """Return the largest believable change for one kept hour, per statistic.
+
+    Older versions could write a drop followed by a jump back up; a jump
+    left after the drop is gone would count usage twice. A real hour (an
+    electric car charging, say) is rarely more than three times the
+    largest hour Contact returned in the same run, so anything above that,
+    or above the floor if that's higher, is taken to be such a jump.
+    """
+    largest = dict.fromkeys(KEPT_CHANGE_FLOORS, 0.0)
+    for p in points:
+        largest[KWH_STATISTIC_ID] = max(largest[KWH_STATISTIC_ID], p.kwh)
+        if p.dollars is not None:
+            largest[DOLLAR_STATISTIC_ID] = max(largest[DOLLAR_STATISTIC_ID], p.dollars)
+        largest[OFFPEAK_KWH_STATISTIC_ID] = max(
+            largest[OFFPEAK_KWH_STATISTIC_ID], p.offpeak_kwh
+        )
+    return {
+        statistic_id: max(3 * largest[statistic_id], floor)
+        for statistic_id, floor in KEPT_CHANGE_FLOORS.items()
+    }
+
+
+def kept_changes(
+    rows: dict[str, list[tuple[datetime, float]]],
+    baselines: dict[str, float],
+    keep: Callable[[datetime], bool],
+    caps: dict[str, float],
+) -> tuple[dict[str, dict[datetime, float]], set[datetime]]:
+    """Return each statistic's recorded change for the hours `keep` selects.
+
+    rows are each statistic's recorded (start, sum) rows in time order, and
+    baselines the sums recorded before the first of them. A change is a
+    row's sum less the row before it, counted as 0 when:
+
+    - it is negative: usage can't go down, so a drop is a fault left by an
+      older version;
+    - the row before it is one being rewritten from Contact's data: the two
+      totals don't belong to the same series, so their difference means
+      nothing (at most one hour's usage is lost at each such boundary);
+    - it is above the statistic's cap (see kept_change_caps).
+
+    Also returns the hours left out for being above a cap.
+    """
+    changes: dict[str, dict[datetime, float]] = {}
+    implausible: set[datetime] = set()
+    for statistic_id, statistic_rows in rows.items():
+        previous = baselines[statistic_id]
+        previous_kept = True
+        kept: dict[datetime, float] = {}
+        for start, total in statistic_rows:
+            kept_hour = keep(start)
+            if kept_hour:
+                change = max(0.0, total - previous) if previous_kept else 0.0
+                if change > caps[statistic_id]:
+                    implausible.add(start)
+                    change = 0.0
+                kept[start] = change
+            previous, previous_kept = total, kept_hour
+        changes[statistic_id] = kept
+    return changes, implausible
+
+
+def _hours_between(first: datetime, last: datetime) -> list[datetime]:
+    """Return every whole hour from first to last, inclusive, in UTC.
+
+    Stepping in UTC: adding an hour to a time in a zone with daylight
+    saving steps the wall clock, which skips or repeats an hour.
+    """
+    hour = first.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    if hour < first:
+        hour += timedelta(hours=1)
+    end = last.astimezone(UTC)
+    hours = []
+    while hour <= end:
+        hours.append(hour)
+        hour += timedelta(hours=1)
+    return hours
 
 
 def offpeak_hours_of(
@@ -261,6 +402,30 @@ async def async_last_recorded_before(
         if rows:
             return dt_util.utc_from_timestamp(rows[-1][0])
     return None
+
+
+async def async_recorded_rows(
+    hass: HomeAssistant, statistic_ids: set[str], start: datetime, end: datetime
+) -> dict[str, list[tuple[datetime, float]]]:
+    """Return each statistic's (UTC start, sum) rows from start to end (exclusive)."""
+    rows = await get_recorder_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start,
+        end,
+        statistic_ids,
+        "hour",
+        None,
+        {"sum"},
+    )
+    return {
+        statistic_id: [
+            (dt_util.utc_from_timestamp(r["start"]), float(r["sum"]))
+            for r in rows.get(statistic_id, [])
+            if r.get("sum") is not None
+        ]
+        for statistic_id in statistic_ids
+    }
 
 
 async def async_recorded_between(
