@@ -47,4 +47,4 @@ async def _async_rebuild_history(call: ServiceCall) -> None:
         raise ServiceValidationError(
             translation_domain=DOMAIN, translation_key="already_running"
         )
-    coordinator.async_start_rebuild(call.data.get(ATTR_DAYS, coordinator.usage_days))
+    coordinator.async_start_rebuild(call.data.get(ATTR_DAYS))

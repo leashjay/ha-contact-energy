@@ -406,13 +406,16 @@ async def rebuild(hass: HomeAssistant, **data) -> None:
 
 @pytest.fixture
 def rebuild_days() -> Generator[list[int]]:
-    """Stop the rebuild before it fetches anything; yields the days asked for."""
+    """Stop the rebuild before it fetches anything; yields the days it fetches."""
     asked: list[int] = []
 
-    async def record_days(self, days: int) -> None:
+    async def record_days(self, first_day, days: int, **kwargs) -> bool:
         asked.append(days)
+        return False
 
-    with patch.object(ContactEnergyCoordinator, "_async_rebuild", record_days):
+    with patch.object(
+        ContactEnergyCoordinator, "_async_refresh_electricity", record_days
+    ):
         yield asked
 
 
@@ -530,6 +533,7 @@ class TestRebuildAction:
     async def test_days(self, hass, rebuild_days, data, options, expected):
         await setup(hass, make_entry(hass, options=options))
         await hass.async_block_till_done(wait_background_tasks=True)
+        rebuild_days.clear()
 
         await rebuild(hass, **data)
         await hass.async_block_till_done(wait_background_tasks=True)
@@ -538,6 +542,8 @@ class TestRebuildAction:
 
     async def test_days_must_be_a_number(self, hass, rebuild_days):
         await setup(hass, make_entry(hass))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        rebuild_days.clear()
         with pytest.raises(vol.Invalid):
             await rebuild(hass, days="a week")
         assert rebuild_days == []

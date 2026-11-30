@@ -33,6 +33,8 @@ from custom_components.contact_energy.statistics import (
     cumulative,
     currency_of,
     electricity_statistics,
+    has_usage_data,
+    kept_changes,
     parse_gas_points,
     parse_hourly_points,
 )
@@ -272,6 +274,42 @@ class TestEveryHour:
         assert len(utc) == len(set(utc)) == hours
         assert all(b - a == timedelta(hours=1) for a, b in zip(utc, utc[1:]))
         assert (utc[0], utc[-1]) == (first.astimezone(UTC), last.astimezone(UTC))
+
+
+class TestKeptUsage:
+    def test_changes_from_the_row_before_with_drops_as_zero(self):
+        t = [datetime(2026, 5, 1, h, tzinfo=UTC) for h in range(4)]
+        rows = {
+            KWH_STATISTIC_ID: [(t[0], 11.0), (t[1], 9.0), (t[2], 12.0), (t[3], 13.0)]
+        }
+        changes = kept_changes(
+            rows, {KWH_STATISTIC_ID: 10.0}, lambda start: start != t[3]
+        )
+        assert changes == {KWH_STATISTIC_ID: {t[0]: 1.0, t[1]: 0.0, t[2]: 3.0}}
+
+    def test_kept_hours_extend_every_statistic(self):
+        raw = [nz_point((2026, 5, 1, 0), "1.0", offpeak="0.00")]
+        later = datetime(2026, 5, 1, 2, tzinfo=NZ).astimezone(UTC)
+        kwh, dollars, offpeak = electricity_statistics(
+            parse_hourly_points(raw), ZERO, kept={KWH_STATISTIC_ID: {later: 2.0}}
+        )
+        assert sums(kwh) == pytest.approx([1.0, 1.0, 3.0])
+        assert sums(dollars) == pytest.approx([0.1, 0.1, 0.1])
+        assert sums(offpeak) == pytest.approx([0.0, 0.0, 0.0])
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ([], False),
+            ([point(None), point("")], False),
+            (["junk", None], False),
+            ([point("0.00")], True),
+            ([point(0)], True),
+            ([point("1.5")], True),
+        ],
+    )
+    def test_has_usage_data(self, raw, expected):
+        assert has_usage_data(raw) is expected
 
 
 class TestCurrency:

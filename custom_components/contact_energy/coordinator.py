@@ -9,6 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from homeassistant.components import persistent_notification
+from homeassistant.components.recorder import get_instance as get_recorder_instance
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant, callback
@@ -46,9 +47,12 @@ from .statistics import (
     async_last_recorded_before,
     async_publish,
     async_recorded_between,
+    async_recorded_rows,
     cumulative,
     currency_of,
     electricity_statistics,
+    has_usage_data,
+    kept_changes,
     parse_gas_points,
     parse_hourly_points,
 )
@@ -177,6 +181,12 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         self._failed_day: date | None = None
         # The day the stuck-day repair issue is shown for, if any.
         self._stuck_day: date | None = None
+        # From the last run of _async_refresh_electricity: whether it failed
+        # before fetching any day, the empty days that kept recorded usage,
+        # and the last day Contact had usage for.
+        self._failed_before_any_day = False
+        self._kept_days: list[date] = []
+        self._last_data_day: date | None = None
 
     async def _async_update_data(self) -> None:
         """Refresh the last few days of electricity, then gas."""
@@ -222,26 +232,28 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             self.history_busy = False
 
     @callback
-    def async_start_rebuild(self, days: int) -> None:
-        """Start rebuilding the last `days` days of electricity in the background.
+    def async_start_rebuild(self, days: int | None = None) -> None:
+        """Start rebuilding electricity history in the background.
 
-        The caller checks history_busy first; it is set here, before the
-        task starts, so a second call straight after is refused too.
+        days defaults to the configured days of history. The caller checks
+        history_busy first; it is set here, before the task starts, so a
+        second call straight after is refused too.
         """
         self.history_busy = True
         self.config_entry.async_create_background_task(
             self.hass, self.async_rebuild(days), name=f"{DOMAIN}_rebuild_history"
         )
 
-    async def async_rebuild(self, days: int) -> None:
+    async def async_rebuild(self, days: int | None = None) -> None:
         """Refetch the last `days` days of electricity and rewrite every hour of them.
 
         For repairing history written by older versions (negative steps,
         gaps), which the backfill skips because it is recorded. Every hour
         from the first day's midnight to the last hour Contact has is
         rewritten from the total recorded before that midnight, so no
-        earlier row in the range survives. If any day fails, nothing is
-        written. A notification says how it went. Gas isn't rebuilt: each
+        earlier row in the range survives; days Contact returns nothing for
+        keep their recorded usage, without drops. If any day fails, nothing
+        is written. A notification says how it went. Gas isn't rebuilt: each
         refresh already rewrites its whole 24-month window.
         """
         self.history_busy = True
@@ -254,9 +266,10 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         finally:
             self.history_busy = False
 
-    async def _async_rebuild(self, days: int) -> None:
+    async def _async_rebuild(self, days: int | None) -> None:
         """Rebuild under the write lock, then replace the progress notification."""
-        days = max(1, min(MAX_USAGE_DAYS, days))
+        chosen = days is not None
+        days = max(1, min(MAX_USAGE_DAYS, self.usage_days if days is None else days))
         first_day = contact_today() - timedelta(days=days)
         last_day = first_day + timedelta(days=days - 1)
         _LOGGER.info("Rebuilding %d days of usage history from %s", days, first_day)
@@ -267,6 +280,9 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 progress=(REBUILD_NOTIFICATION_ID, REBUILD_TITLE),
                 rebuild=True,
             )
+            if written:
+                # Say it's finished only once the rows are in the database.
+                await get_recorder_instance(self.hass).async_block_till_done()
         except InvalidAuth:
             _LOGGER.warning(
                 "Rebuilding usage history stopped: Contact Energy refused the password"
@@ -279,15 +295,22 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             )
             return
         except CannotConnect, NoAccount:
+            day = self._failed_day
             _LOGGER.warning(
-                "Rebuilding usage history stopped: couldn't fetch usage for %s",
-                self._failed_day,
+                "Rebuilding usage history stopped: couldn't fetch usage for %s", day
             )
-            self._notify_rebuild(
-                f"Rebuilding stopped: Contact Energy couldn't supply usage for "
-                f"{self._failed_day}. Nothing was changed. Try again later.",
-                failed=True,
+            message = (
+                f"Rebuilding stopped: Contact Energy couldn't supply usage for {day}. "
+                "Nothing was changed."
             )
+            if self._failed_before_any_day:
+                message += (
+                    f" If {day} is before your Contact Energy account started, run "
+                    "the action again with fewer days; otherwise try again later."
+                )
+            else:
+                message += " Try again later."
+            self._notify_rebuild(message, failed=True)
             return
         except Exception:
             _LOGGER.exception("Rebuilding usage history failed")
@@ -297,16 +320,34 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 failed=True,
             )
             return
-        if written:
-            self._notify_rebuild(
-                f"Rebuilt electricity usage and cost for {days} days, "
-                f"{first_day} to {last_day}."
-            )
-        else:
+        if not written:
             self._notify_rebuild(
                 f"Contact Energy returned no usage from {first_day} to {last_day}, "
                 "so nothing was changed."
             )
+            return
+        message = (
+            f"Rebuilt electricity usage and cost from {first_day} to "
+            f"{self._last_data_day}, the last day Contact Energy has usage for."
+        )
+        if kept := self._kept_days:
+            if len(kept) <= 5:
+                listed = ", ".join(str(d) for d in kept)
+            else:
+                listed = f"{len(kept)} days from {kept[0]} to {kept[-1]}"
+            message += (
+                f" Contact Energy returned nothing for {listed}, so the usage "
+                "already recorded for them was kept (without any drops)."
+            )
+        if not chosen and await async_last_recorded_before(
+            self.hass, KWH_STATISTIC_ID, contact_midnight(first_day)
+        ):
+            message += (
+                f" History before {first_day} wasn't rebuilt. To reach older "
+                "problems, run the action again with more days (up to "
+                f"{MAX_USAGE_DAYS})."
+            )
+        self._notify_rebuild(message)
 
     @callback
     def _notify_rebuild(self, message: str, *, failed: bool = False) -> None:
@@ -452,14 +493,20 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         succeeds are skipped. If the first few requests all fail, Contact is
         probably down and the run stops there.
 
-        A rebuild skips nothing and writes nothing unless every day is
-        fetched, and rewrites every hour from first_day's midnight even if
-        Contact has no usage for the first days. progress is the
+        Every hour from the first fetched day's midnight is rewritten; a day
+        Contact returns nothing for keeps its recorded usage (see
+        _async_write_electricity). A rebuild writes nothing unless every day
+        after any skipped leading days is fetched. progress is the
         notification ID and title to show progress under, if any. Returns
         whether anything was written.
         """
         self._failed_day = None
+        self._failed_before_any_day = False
+        self._kept_days = []
+        self._last_data_day = None
         raw: list[dict[str, Any]] = []
+        fetched: list[date] = []
+        empty_days: set[date] = set()
         fetched_a_day = False
         skipped: list[date] = []
         failure: ContactEnergyError | None = None
@@ -486,11 +533,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 failure, failed_day = err, day
                 break
             except ContactEnergyError as err:
-                if (
-                    not rebuild
-                    and not fetched_a_day
-                    and i + 1 < MAX_FAILURES_BEFORE_STOPPING
-                ):
+                if not fetched_a_day and i + 1 < MAX_FAILURES_BEFORE_STOPPING:
                     if history_starts_here is None:
                         history_starts_here = (
                             await async_last_recorded_before(
@@ -512,6 +555,9 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             fetched_a_day = True
             failure = None
             raw.extend(day_raw)
+            fetched.append(day)
+            if not has_usage_data(day_raw):
+                empty_days.add(day)
             if day == self._stuck_day:
                 self._stuck_day = None
                 async_delete_stuck_day_issue(self.hass)
@@ -524,6 +570,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 skipped[0],
             )
         self._failed_day = failed_day
+        self._failed_before_any_day = failed_day is not None and not fetched_a_day
         if (
             failed_day is not None
             and not rebuild
@@ -534,14 +581,12 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             self._report_stuck_day(failed_day)
         points = parse_hourly_points(raw)
         written = False
-        if rebuild:
-            if points and failure is None:
-                await self._async_write_electricity(points, contact_midnight(first_day))
-                written = True
-        elif points and (
-            failed_day is None or not await self._async_recorded_from(failed_day)
+        if points and (
+            failure is None
+            if rebuild
+            else failed_day is None or not await self._async_recorded_from(failed_day)
         ):
-            await self._async_write_electricity(points)
+            await self._async_write_electricity(points, fetched, empty_days)
             written = True
         if failure is not None:
             raise failure
@@ -579,19 +624,20 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         )
 
     async def _async_write_electricity(
-        self, points: list[HourlyPoint], first_hour: datetime | None = None
+        self, points: list[HourlyPoint], days: list[date], empty_days: set[date]
     ) -> None:
-        """Rewrite every hour from first_hour to the last point, continuing the totals.
+        """Rewrite every hour of the fetched days, continuing the totals.
 
-        first_hour defaults to the start of the New Zealand day of the
-        earliest point. Hours without usage are written too, carrying the
-        totals forward, so no row recorded earlier in the range (by an older
-        version, or before Contact revised a day) is left behind with a total
-        out of step with the rows around it. Hours after the last point are
-        left alone: their usage isn't available yet. Days before the earliest
-        point are left alone too unless first_hour is given, so a day Contact
-        returns nothing for at the start of a refresh can't wipe what's
-        recorded for it.
+        Every hour from the first day's midnight is written, for all three
+        statistics, carrying the totals forward through hours without usage,
+        so no row recorded earlier (by an older version, or before Contact
+        revised a day) is left out of step with the rows around it.
+
+        Hours Contact gave nothing for keep their recorded usage, moved onto
+        the new totals: the days in empty_days (an empty answer may be a
+        fault at Contact's end, or a month it no longer serves), and the
+        hours after the last point (not published yet). A recorded drop
+        counts as no usage. Hours with nothing recorded either stay flat.
 
         The totals continue from what was recorded before the earliest hour
         actually written, not from a computed window start: points carry their
@@ -599,11 +645,33 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         count those hours twice.
         """
         earliest = min(p.start for p in points)
-        if first_hour is None:
-            first_hour = contact_midnight(earliest.astimezone(CONTACT_TIME_ZONE).date())
-        first_hour = min(first_hour, earliest)
+        last_point = max(p.start for p in points)
+        first_hour = min(contact_midnight(days[0]), earliest)
+        end = contact_midnight(days[-1] + timedelta(days=1))
         baselines = await async_baseline_sums(self.hass, _ELECTRICITY_IDS, first_hour)
-        kwh, dollars, offpeak = electricity_statistics(points, baselines, first_hour)
+        recorded = await async_recorded_rows(
+            self.hass, _ELECTRICITY_IDS, first_hour, end
+        )
+
+        def keep(start: datetime) -> bool:
+            return (
+                start > last_point
+                or start.astimezone(CONTACT_TIME_ZONE).date() in empty_days
+            )
+
+        kept = kept_changes(recorded, baselines, keep)
+        self._kept_days = sorted(
+            {
+                start.astimezone(CONTACT_TIME_ZONE).date()
+                for changes in kept.values()
+                for start in changes
+            }
+            & empty_days
+        )
+        self._last_data_day = last_point.astimezone(CONTACT_TIME_ZONE).date()
+        kwh, dollars, offpeak = electricity_statistics(
+            points, baselines, first_hour, kept
+        )
         kwh_unit = UnitOfEnergy.KILO_WATT_HOUR
         async_publish(
             self.hass, KWH_STATISTIC_ID, "Electricity Usage", kwh_unit, "energy", kwh

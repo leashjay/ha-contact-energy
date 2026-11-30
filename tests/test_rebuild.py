@@ -45,8 +45,9 @@ WINDOW_START = contact_midnight(DAYS[0])
 BEFORE = WINDOW_START - timedelta(hours=1)
 BASELINES = {KWH_STATISTIC_ID: 100.0, DOLLAR_STATISTIC_ID: 40.0}
 BASELINES[OFFPEAK_KWH_STATISTIC_ID] = 7.0
-# A row after the last hour Contact has (yesterday 12:00): left alone.
-TAIL = (contact_midnight(DAYS[-1]) + timedelta(hours=20), 1000.0)
+# A row after the last hour Contact has (yesterday 12:00), 1.5 kWh over the
+# row recorded before it: kept, moved onto the rebuilt total.
+TAIL = (contact_midnight(DAYS[-1]) + timedelta(hours=20), 71.5)
 
 
 @pytest.fixture
@@ -150,34 +151,102 @@ class TestRebuild:
         assert client.days == DAYS
         usage = expected_usage()
         for statistic_id in ELECTRICITY:
+            # All three statistics run to the kept hour.
+            usage[statistic_id][TAIL[0]] = (
+                1.5 if statistic_id == KWH_STATISTIC_ID else 0
+            )
             expected = [(BEFORE, BASELINES[statistic_id])] + every_hour(
                 WINDOW_START, usage[statistic_id], BASELINES[statistic_id]
             )
-            if statistic_id == KWH_STATISTIC_ID:
-                expected.append(TAIL)
             assert_rows(await recorded(hass, statistic_id), expected)
         # Nine whole days, then yesterday to noon.
-        assert len(every_hour(WINDOW_START, usage[KWH_STATISTIC_ID])) == 9 * 24 + 13
+        assert len(every_hour(WINDOW_START, expected_usage()[DOLLAR_STATISTIC_ID])) == (
+            9 * 24 + 13
+        )
         await assert_never_drops(hass)
 
-    async def test_first_days_without_usage_are_rewritten_too(self, hass):
-        """Unlike a refresh, the rebuild trusts Contact from the window's
-        first midnight, so stale rows there are replaced."""
-        await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0), (at(0, 5), 500.0)])
-        client = FakeClient()
-        client.hourly = {d: two_points(d) for d in DAYS[2:]}
+    async def test_an_empty_day_keeps_its_recorded_usage_without_drops(self, hass):
+        """Contact returning nothing (a fault, or a month it no longer
+        serves) mustn't wipe recorded usage; a drop in it is a fault."""
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [(BEFORE, 100.0), (at(1, 0), 101.0), (at(1, 5), 99.0), (at(1, 8), 104.0)],
+        )
+        await record(hass, DOLLAR_STATISTIC_ID, [(BEFORE, 40.0), (at(1, 8), 41.0)])
+        client = contact_with_usage()
+        client.hourly[DAYS[1]] = []
 
-        await make_coordinator(hass, client).async_rebuild(10)
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
 
+        usage = expected_usage([d for d in DAYS if d != DAYS[1]])
+        # 1 kWh, a drop (none), then 5 kWh.
+        usage[KWH_STATISTIC_ID] |= {at(1, 0): 1.0, at(1, 5): 0.0, at(1, 8): 5.0}
+        usage[DOLLAR_STATISTIC_ID][at(1, 8)] = 1.0
+        for statistic_id in (KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID):
+            assert_rows(
+                await recorded(hass, statistic_id),
+                [(BEFORE, BASELINES[statistic_id])]
+                + every_hour(
+                    WINDOW_START, usage[statistic_id], BASELINES[statistic_id]
+                ),
+            )
+        await assert_never_drops(hass)
+        assert (
+            f"Contact Energy returned nothing for {DAYS[1]}, so the usage already "
+            "recorded for them was kept (without any drops)."
+        ) in notify.async_create.call_args.args[1]
+
+    async def test_an_empty_day_with_nothing_recorded_stays_flat(self, hass):
+        await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0)])
+        client = contact_with_usage()
+        client.hourly[DAYS[4]] = []
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        usage = expected_usage([d for d in DAYS if d != DAYS[4]])
         assert_rows(
             await recorded(hass, KWH_STATISTIC_ID),
             [(BEFORE, 100.0)]
-            + every_hour(
-                WINDOW_START,
-                expected_usage(DAYS[2:])[KWH_STATISTIC_ID],
-                base=100.0,
-            ),
+            + every_hour(WINDOW_START, usage[KWH_STATISTIC_ID], 100.0),
         )
+        assert "returned nothing" not in notify.async_create.call_args.args[1]
+
+    async def test_a_day_of_zeros_is_written_as_no_usage(self, hass):
+        """Hours with a value of 0 say the day had no usage: stale rows go."""
+        await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0), (at(4, 3), 150.0)])
+        client = contact_with_usage()
+        client.hourly[DAYS[4]] = [hour_point(DAYS[4], h, "0.00") for h in range(24)]
+
+        await make_coordinator(hass, client).async_rebuild(10)
+
+        usage = expected_usage([d for d in DAYS if d != DAYS[4]])
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            [(BEFORE, 100.0)]
+            + every_hour(WINDOW_START, usage[KWH_STATISTIC_ID], 100.0),
+        )
+
+    async def test_many_kept_days_are_counted(self, hass):
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [(BEFORE, 100.0)] + [(at(i, 3), 100.0 + i) for i in range(1, 8)],
+        )
+        client = contact_with_usage()
+        for day in DAYS[1:8]:
+            client.hourly[day] = []
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        assert (
+            f"Contact Energy returned nothing for 7 days from {DAYS[1]} to "
+            f"{DAYS[7]}, so"
+        ) in notify.async_create.call_args.args[1]
+        await assert_never_drops(hass)
 
     async def test_baseline_found_beyond_the_usual_lookback(self, hass):
         old = WINDOW_START - timedelta(days=100)
@@ -216,16 +285,54 @@ class TestRebuild:
             "notification_id": REBUILD_NOTIFICATION_ID,
         }
 
-    async def test_a_failing_first_day_is_never_skipped(self, hass):
-        """A refresh skips leading failures for a new account; a rebuild
-        would then leave rows on those days out of step."""
+    async def test_leading_failures_skipped_when_nothing_is_recorded_before(self, hass):
+        """Days before the account started, as a refresh treats them."""
         client = contact_with_usage()
-        client.errors[DAYS[0]] = CannotConnect()
+        client.errors.update({d: CannotConnect() for d in DAYS[:2]})
 
         await make_coordinator(hass, client).async_rebuild(10)
 
-        assert client.days == DAYS[:1]
+        assert client.days == DAYS
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            every_hour(
+                contact_midnight(DAYS[2]),
+                expected_usage(DAYS[2:])[KWH_STATISTIC_ID],
+            ),
+        )
+
+    async def test_three_leading_failures_stop_with_a_hint(self, hass):
+        client = contact_with_usage()
+        client.errors.update({d: CannotConnect() for d in DAYS[:3]})
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        assert client.days == DAYS[:3]
         assert await all_rows(hass) == {s: [] for s in ELECTRICITY}
+        assert notify.async_create.call_args.args[1] == (
+            f"Rebuilding stopped: Contact Energy couldn't supply usage for "
+            f"{DAYS[2]}. Nothing was changed. If {DAYS[2]} is before your Contact "
+            "Energy account started, run the action again with fewer days; "
+            "otherwise try again later."
+        )
+
+    async def test_a_failing_first_day_blocks_with_history_before(self, hass):
+        """Skipping it would leave rows recorded on it out of step."""
+        await seed_corrupted_history(hass)
+        before = await all_rows(hass)
+        client = contact_with_usage()
+        client.errors[DAYS[0]] = CannotConnect()
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        assert client.days == DAYS[:1]
+        assert await all_rows(hass) == before
+        assert (
+            "run the action again with fewer days"
+            in (notify.async_create.call_args.args[1])
+        )
 
     async def test_refused_password_asks_to_sign_in_and_changes_nothing(self, hass):
         await seed_corrupted_history(hass)
@@ -279,13 +386,68 @@ class TestRebuild:
             "Fetched 1 of 40 days (2%).",
             "Fetched 21 of 40 days (52%).",
             "Fetched 40 of 40 days (100%).",
-            f"Rebuilt electricity usage and cost for 40 days, {days[0]} to {days[-1]}.",
+            f"Rebuilt electricity usage and cost from {days[0]} to {days[-1]}, the "
+            "last day Contact Energy has usage for.",
         ]
         assert [c.kwargs["title"] for c in calls] == [
             "Contact Energy — rebuilding usage history"
         ] * 3 + ["Contact Energy — usage history rebuilt"]
         assert {c.kwargs["notification_id"] for c in calls} == {REBUILD_NOTIFICATION_ID}
         notify.async_dismiss.assert_not_called()
+
+    async def test_names_the_last_day_with_usage(self, hass):
+        client = contact_with_usage()
+        for day in DAYS[-2:]:
+            client.hourly[day] = []
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        assert notify.async_create.call_args.args[1] == (
+            f"Rebuilt electricity usage and cost from {DAYS[0]} to {DAYS[-3]}, the "
+            "last day Contact Energy has usage for."
+        )
+
+    @pytest.mark.parametrize(
+        ("history_before", "days", "said"),
+        [(True, None, True), (True, 10, False), (False, None, False)],
+        ids=["default days", "days given", "nothing older"],
+    )
+    async def test_says_when_older_history_was_not_rebuilt(
+        self, hass, history_before, days, said
+    ):
+        if history_before:
+            await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0)])
+        client = contact_with_usage()
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client, usage_days=10).async_rebuild(days)
+
+        assert client.days == DAYS
+        message = notify.async_create.call_args.args[1]
+        assert (
+            f"History before {DAYS[0]} wasn't rebuilt. To reach older problems, run "
+            "the action again with more days (up to 365)."
+        ) in message or not said
+        assert ("wasn't rebuilt" in message) is said
+
+    async def test_finished_only_once_the_recorder_has_committed(self, hass):
+        events: list[str] = []
+        recorder = coordinator_module.get_recorder_instance(hass)
+        real_wait = recorder.async_block_till_done
+
+        async def wait():
+            events.append("committed")
+            await real_wait()
+
+        with (
+            patch.object(recorder, "async_block_till_done", wait),
+            patch.object(coordinator_module, "persistent_notification") as notify,
+        ):
+            notify.async_create.side_effect = lambda *a, **k: events.append(k["title"])
+            await make_coordinator(hass, contact_with_usage()).async_rebuild(10)
+
+        assert events[-2:] == ["committed", "Contact Energy — usage history rebuilt"]
 
     async def test_no_usage_at_all_changes_nothing(self, hass):
         await seed_corrupted_history(hass)
