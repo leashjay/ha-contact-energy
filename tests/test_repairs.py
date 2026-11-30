@@ -8,7 +8,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
 from custom_components.contact_energy.const import DOMAIN, RECENT_DAYS
-from custom_components.contact_energy.coordinator import (
+from custom_components.contact_energy.history import (
     STUCK_DAY_ISSUE_ID,
     contact_midnight,
 )

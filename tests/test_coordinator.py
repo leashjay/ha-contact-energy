@@ -21,6 +21,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 from custom_components.contact_energy import (
     config_flow,  # noqa: F401  (registers the flow handler, as setup does)
     coordinator as coordinator_module,
+    history as history_module,
 )
 from custom_components.contact_energy.api import (
     CannotConnect,
@@ -39,11 +40,13 @@ from custom_components.contact_energy.const import (
     UPDATE_INTERVAL,
 )
 from custom_components.contact_energy.coordinator import (
-    PROGRESS_NOTIFICATION_ID,
     ContactEnergyCoordinator,
-    contact_midnight,
     gas_price_of,
     usage_days_of,
+)
+from custom_components.contact_energy.history import (
+    PROGRESS_NOTIFICATION_ID,
+    contact_midnight,
 )
 from custom_components.contact_energy.statistics import async_publish
 
@@ -440,7 +443,7 @@ class TestRefreshElectricity:
         ]
 
     async def test_regular_refresh_never_shows_progress(self, hass):
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(
                 hass, FakeClient(), usage_days=40
             )._async_update_data()
@@ -655,7 +658,7 @@ async def record_days(hass, *days):
 class TestBackfill:
     async def test_nothing_to_do_within_the_refresh_window(self, hass):
         client = FakeClient()
-        with patch.object(coordinator_module, "async_recorded_between") as check:
+        with patch.object(history_module, "async_recorded_between") as check:
             await make_coordinator(
                 hass, client, usage_days=RECENT_DAYS
             ).async_backfill()
@@ -736,7 +739,7 @@ class TestBackfill:
         )
 
     async def test_shows_and_dismisses_progress(self, hass):
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             coordinator = make_coordinator(hass, FakeClient(), usage_days=40)
             await coordinator.async_backfill()
 
@@ -761,7 +764,7 @@ class TestBackfill:
         client.hourly = {d: [hour_point(d, 0, "2.0")] for d in (first, after)}
         client.errors[TODAY - timedelta(days=3)] = error
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client, usage_days=30).async_backfill()
 
         assert await recorded(hass, KWH_STATISTIC_ID) == [(local_midnight(first), 2.0)]

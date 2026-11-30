@@ -12,11 +12,8 @@ from homeassistant.helpers.typing import ConfigType
 
 from .api import ContactEnergyClient
 from .const import DOMAIN, TITLE
-from .coordinator import (
-    ContactEnergyConfigEntry,
-    ContactEnergyCoordinator,
-    async_delete_stuck_day_issue,
-)
+from .coordinator import ContactEnergyConfigEntry, ContactEnergyCoordinator
+from .history import async_delete_stuck_day_issue
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)

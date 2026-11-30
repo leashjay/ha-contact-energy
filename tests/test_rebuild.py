@@ -7,7 +7,10 @@ from unittest.mock import patch
 import pytest
 from homeassistant.config_entries import SOURCE_REAUTH
 
-from custom_components.contact_energy import coordinator as coordinator_module
+from custom_components.contact_energy import (
+    coordinator as coordinator_module,
+    history as history_module,
+)
 from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
 from custom_components.contact_energy.const import (
     DOLLAR_STATISTIC_ID,
@@ -17,7 +20,7 @@ from custom_components.contact_energy.const import (
     OFFPEAK_KWH_STATISTIC_ID,
     RECENT_DAYS,
 )
-from custom_components.contact_energy.coordinator import (
+from custom_components.contact_energy.history import (
     REBUILD_NOTIFICATION_ID,
     contact_midnight,
 )
@@ -177,7 +180,7 @@ class TestRebuild:
         client = contact_with_usage()
         client.hourly[DAYS[1]] = []
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         usage = expected_usage([d for d in DAYS if d != DAYS[1]])
@@ -203,7 +206,7 @@ class TestRebuild:
         client = contact_with_usage()
         client.hourly[DAYS[4]] = []
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         usage = expected_usage([d for d in DAYS if d != DAYS[4]])
@@ -239,7 +242,7 @@ class TestRebuild:
         for day in DAYS[1:8]:
             client.hourly[day] = []
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         assert (
@@ -270,7 +273,7 @@ class TestRebuild:
         client = contact_with_usage()
         client.errors[DAYS[6]] = error
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         assert client.days == DAYS[:7]
@@ -305,7 +308,7 @@ class TestRebuild:
         client = contact_with_usage()
         client.errors.update({d: CannotConnect() for d in DAYS[:3]})
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         assert client.days == DAYS[:3]
@@ -324,7 +327,7 @@ class TestRebuild:
         client = contact_with_usage()
         client.errors[DAYS[0]] = CannotConnect()
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         assert client.days == DAYS[:1]
@@ -340,7 +343,7 @@ class TestRebuild:
         client = contact_with_usage()
         client.errors[DAYS[3]] = InvalidAuth()
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
         await hass.async_block_till_done()
 
@@ -359,7 +362,7 @@ class TestRebuild:
         coordinator = make_coordinator(hass, client)
 
         with (
-            patch.object(coordinator_module, "persistent_notification") as notify,
+            patch.object(history_module, "persistent_notification") as notify,
             patch.object(
                 coordinator, "_async_write_electricity", side_effect=RuntimeError
             ),
@@ -378,7 +381,7 @@ class TestRebuild:
         days = days_back(40)
         client.hourly = {d: two_points(d) for d in days}
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(40)
 
         calls = notify.async_create.call_args_list
@@ -400,7 +403,7 @@ class TestRebuild:
         for day in DAYS[-2:]:
             client.hourly[day] = []
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
         assert notify.async_create.call_args.args[1] == (
@@ -420,7 +423,7 @@ class TestRebuild:
             await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0)])
         client = contact_with_usage()
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client, usage_days=10).async_rebuild(days)
 
         assert client.days == DAYS
@@ -433,7 +436,7 @@ class TestRebuild:
 
     async def test_finished_only_once_the_recorder_has_committed(self, hass):
         events: list[str] = []
-        recorder = coordinator_module.get_recorder_instance(hass)
+        recorder = history_module.get_recorder_instance(hass)
         real_wait = recorder.async_block_till_done
 
         async def wait():
@@ -442,7 +445,7 @@ class TestRebuild:
 
         with (
             patch.object(recorder, "async_block_till_done", wait),
-            patch.object(coordinator_module, "persistent_notification") as notify,
+            patch.object(history_module, "persistent_notification") as notify,
         ):
             notify.async_create.side_effect = lambda *a, **k: events.append(k["title"])
             await make_coordinator(hass, contact_with_usage()).async_rebuild(10)
@@ -453,7 +456,7 @@ class TestRebuild:
         await seed_corrupted_history(hass)
         before = await all_rows(hass)
 
-        with patch.object(coordinator_module, "persistent_notification") as notify:
+        with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, FakeClient()).async_rebuild(10)
 
         assert await all_rows(hass) == before
@@ -505,7 +508,7 @@ class TestRebuild:
 
         with (
             patch.object(coordinator, "_async_refresh_electricity", never_finishes),
-            patch.object(coordinator_module, "persistent_notification") as notify,
+            patch.object(history_module, "persistent_notification") as notify,
         ):
             task = hass.async_create_task(coordinator.async_rebuild(10))
             await started.wait()
