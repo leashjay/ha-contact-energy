@@ -3,5 +3,5 @@
 # pytest-asyncio, requests, requests-mock, freezegun, pytest-socket).
 pytest-homeassistant-custom-component==0.13.375
 ruff==0.17.0
-# Lints the GitHub Actions workflows (and their shell steps, with shellcheck).
+# Workflow lint (with shellcheck).
 actionlint-py==1.7.12.25

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Probe the Contact Energy API and show which fields its responses have.
 
-Prints status codes, field names and a few sample usage values (kWh, dollars,
-dates); never the login, account or contract numbers, or the address, so the
-output can be shared when reporting an API change.
+Prints status codes, field names and sample usage values only: never the
+login, account or contract numbers, or the address.
 """
 
 import os

@@ -27,13 +27,10 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
-      # Only ruff and actionlint, at the versions requirements-test.txt pins:
-      # the rest of that file is the Home Assistant test harness, which lint
-      # doesn't need.
+      # Only ruff and actionlint from requirements-test.txt, not the test harness.
       - run: pip install "$(grep '^ruff==' requirements-test.txt)" "$(grep '^actionlint-py==' requirements-test.txt)"
       - run: ruff check .
       - run: ruff format --check .
-      # The workflows release what people install, so they're checked too.
       - run: actionlint -color
 
   tests:
@@ -50,7 +47,6 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-test.txt
       - run: pip install -r requirements-test.txt
-      # Home Assistant's Silver rule asks for more than 95 % test coverage.
       - run: >-
           pytest tests/ -v --tb=short
           --cov=custom_components/contact_energy

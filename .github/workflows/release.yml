@@ -5,9 +5,8 @@ name: Release
 # branch, offered only to people who turn on beta/pre-release versions.
 # The zip is attached while the release is still a draft, then the release is
 # published, so this works with GitHub's immutable releases turned on.
-# A release is only made from a commit that passed the checks the main
-# ruleset requires, and the zip gets a signed build provenance attestation,
-# so anyone can check it was built here from that commit:
+# Only a commit that passed the required checks is released. The zip gets a
+# build provenance attestation:
 #   gh attestation verify contact_energy.zip -R leashjay/ha-contact-energy
 on:
   push:
@@ -23,7 +22,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    # Up to 20 minutes of it waiting for checks on a just-merged commit.
+    # Includes up to 20 minutes waiting for checks.
     timeout-minutes: 30
     permissions:
       contents: write # create the release and upload the zip
@@ -73,14 +72,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The checks the "main" ruleset requires before merging. A tag pushed
-          # straight after a merge may arrive before they finish, so wait.
-          # A beta's commit is checked by its pull request's runs.
+          # The checks the "main" ruleset requires. Betas use their pull
+          # request's runs.
           required="Lint Tests Hassfest HACS"
           for _ in $(seq 1 40); do
             waiting="" failed=""
             for name in $required; do
-              # A failed API call (a blip or rate limit) counts as still waiting.
+              # An API error counts as still waiting.
               result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$name&filter=latest" \
                 --jq 'if .total_count == 0 then "missing"
                       else (.check_runs | sort_by(.started_at // "9999") | last
