@@ -1,9 +1,10 @@
 name: Latest Home Assistant
 
 # CI pins the test harness (and so Home Assistant) in requirements-test.txt,
-# so a change in a newer Home Assistant only shows up when Dependabot bumps
-# the pin. This runs the tests against the newest harness every week, so a
-# deprecation or breaking change is seen before users update.
+# so a change in a newer Home Assistant only shows up here once Dependabot
+# bumps the pin. This runs the tests every week against the newest harness,
+# which is published soon after each Home Assistant release, to catch
+# breaking changes and deprecations as users start updating.
 on:
   workflow_dispatch:
   schedule:
@@ -25,8 +26,32 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install --upgrade pytest-homeassistant-custom-component
-      - name: Show the Home Assistant version tested
-        run: pip show homeassistant | grep -i '^version'
-      # Deprecation warnings are shown in the summary, so they can be fixed
-      # before they become errors.
-      - run: pytest tests/ --tb=short -W default::DeprecationWarning
+      - name: Check the newest harness was installed
+        # If a newer harness needs a newer Python, pip quietly installs an
+        # older one, and this would test an old Home Assistant.
+        run: |
+          installed=$(pip show pytest-homeassistant-custom-component | sed -n 's/^Version: //p')
+          latest=$(curl -fsS https://pypi.org/pypi/pytest-homeassistant-custom-component/json | jq -r .info.version)
+          echo "Harness $installed (latest $latest), Home Assistant $(pip show homeassistant | sed -n 's/^Version: //p')"
+          if [ "$installed" != "$latest" ]; then
+            echo "::error::Installed harness $installed is not the latest ($latest); it may need a newer Python."
+            exit 1
+          fi
+      - name: Run the tests, showing warnings as they're logged
+        # Home Assistant reports a custom integration using something
+        # deprecated in the log ("Detected that custom integration ..."), not
+        # as a Python warning, and pytest only shows logs of failed tests.
+        # shell: bash adds pipefail, so a test failure isn't hidden by tee.
+        shell: bash
+        run: pytest tests/ --tb=short -o log_cli=true --log-cli-level=WARNING 2>&1 | tee pytest.log
+      - name: Fail on deprecated usage reported by Home Assistant
+        run: |
+          if grep -E "Detected that custom integration 'contact_energy'" pytest.log; then
+            echo "::error::Home Assistant reports deprecated usage by this integration (above); fix it before it stops working."
+            exit 1
+          fi
+          # Python deprecation warnings may come from libraries, so they're
+          # only pointed out.
+          if grep -q "DeprecationWarning" pytest.log; then
+            echo "::warning::The test run has deprecation warnings; see the warnings summary in the previous step."
+          fi

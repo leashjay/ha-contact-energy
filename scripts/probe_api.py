@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Probe the Contact Energy API and dump raw responses for schema inspection."""
+"""Probe the Contact Energy API and show which fields its responses have.
 
-import json
+Prints status codes, field names and a few sample usage values (kWh, dollars,
+dates); never the login, account or contract numbers, or the address, so the
+output can be shared when reporting an API change.
+"""
+
 import os
 import sys
 from datetime import datetime, timedelta
@@ -43,10 +47,6 @@ def step(label):
     print(f"\n{'=' * 60}")
     print(f"  {label}")
     print(f"{'=' * 60}")
-
-
-def dump(data):
-    print(json.dumps(data, indent=2, default=str))
 
 
 # --- Login ---
@@ -111,7 +111,7 @@ today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 target = today - timedelta(days=2)
 date_str = f"{target.year}-{str(target.month).zfill(2)}-{str(target.day).zfill(2)}"
 
-step(f"POST /usage/v2/{contract_id} (date={date_str}, interval=hourly)")
+step(f"POST /usage/v2/<contract> (date={date_str}, interval=hourly)")
 url = (
     f"{URL_BASE}/usage/v2/{contract_id}"
     f"?ba={account_id}&interval=hourly&from={date_str}&to={date_str}"
@@ -130,8 +130,9 @@ usage_data = r.json()
 print(f"Records returned: {len(usage_data)}")
 
 if usage_data:
-    print("\n--- First record (full) ---")
-    dump(usage_data[0])
+    print("\n--- First record's fields and value types ---")
+    for key, value in sorted(usage_data[0].items()):
+        print(f"  {key}: {type(value).__name__}")
 
     print("\n--- All field names seen across all records ---")
     all_keys = sorted({k for record in usage_data for k in record})
@@ -160,5 +161,3 @@ else:
     print(
         "No usage data returned for yesterday — try a different date or check the account"
     )
-    print("\nRaw response:")
-    dump(usage_data)

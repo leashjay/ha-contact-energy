@@ -30,7 +30,6 @@ jobs:
       checks: read # see whether the tagged commit passed its checks
       id-token: write # sign the provenance attestation (Sigstore)
       attestations: write # store the attestation
-      artifact-metadata: write # record the zip the attestation is for
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,14 +80,15 @@ jobs:
           for _ in $(seq 1 40); do
             waiting="" failed=""
             for name in $required; do
+              # A failed API call (a blip or rate limit) counts as still waiting.
               result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$name&filter=latest" \
                 --jq 'if .total_count == 0 then "missing"
-                      else (.check_runs | sort_by(.started_at) | last
+                      else (.check_runs | sort_by(.started_at // "9999") | last
                             | if .status != "completed" then "running" else .conclusion end)
-                      end')
+                      end') || result="api-error"
               case "$result" in
                 success) ;;
-                missing|running) waiting="$waiting $name" ;;
+                missing|running|api-error) waiting="$waiting $name" ;;
                 *) failed="$failed $name ($result)" ;;
               esac
             done
@@ -103,7 +103,7 @@ jobs:
             echo "Waiting for:$waiting"
             sleep 30
           done
-          echo "::error::Checks still not finished after 20 minutes:$waiting. Re-run this workflow once they have."
+          echo "::error::Checks still not finished after 20 minutes:$waiting. Re-run this workflow once they have. A beta's checks come from its pull request, so open one for the branch first."
           exit 1
 
       - name: Set the version number in the manifest
