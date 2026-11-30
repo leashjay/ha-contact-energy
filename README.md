@@ -29,6 +29,7 @@
 - 📈 Feeds the **Energy Dashboard** directly, with no template sensors or YAML
 - ⏪ **Loads up to a year of history** in the background
 - 🔁 Keeps recent days up to date, signs in again when Contact's sign-in expires, and asks you to sign in again if your password changes
+- 🛠️ A **Rebuild history** action that repairs negative bars and gaps left by older versions
 
 ## Requirements
 
@@ -119,7 +120,23 @@ Contact Energy doesn't report a gas cost, so the integration works it out from t
 - **Days are New Zealand days,** whatever time zone Home Assistant uses, because that's how Contact reports them.
 - **Signing in:** Contact's sign-in expires after a few hours, so the integration signs in again once its sign-in is 30 minutes old, and once more if Contact returns a server error. If Contact can't be reached when Home Assistant starts, Home Assistant retries setup later.
 - **Where the numbers go:** into Home Assistant's **long-term statistics**, not into sensors. The **Contact Energy Usage** and **Contact Energy Gas Usage** entities are hidden and always read `0`: they only exist so the integration has entities. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**.
-- Each update carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative.
+- Each update carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative. It rewrites every hour it re-reads, including hours with no usage, so no out-of-date total is left behind. If Contact returns nothing at all for a day, that day keeps the usage already recorded for it rather than being wiped, and so do the hours Contact hasn't published yet.
+- **Problems** that hold up loading history, such as a day Contact can't supply, show under **Settings → Repairs** until they clear.
+
+### Rebuild history
+
+Use this if the Energy Dashboard shows negative bars, or days with no usage that should have some. Older versions could leave these in your history, and regular updates don't go back far enough to fix them.
+
+1. Work out how many days to rebuild: count the days from today back to the oldest negative bar or gap, and add a few. For example, if the first bad day is 3 May and today is 30 November, that's 211 days, so use 215. The most is 365, and asking for more days than Contact has usage for does no harm.
+2. Go to **Developer tools → Actions** and choose **Contact Energy: Rebuild history**.
+3. Turn on **Days** and enter that number. If you leave it off, the action uses your **Days of usage history**, which may not reach far enough back; the notification at the end says so if older history wasn't rebuilt.
+4. Select **Perform action**.
+
+The integration fetches each of those days from Contact again and rewrites every hour of electricity usage, cost and Special Rates, carrying on from the total before the first day, so the totals run on without steps or gaps. A day Contact returns nothing for keeps the usage already recorded for it, and so do the hours after the last one Contact has, so the totals join up with them. Drops in that recorded usage are left out, and so are jumps bigger than any real hour (more than three times Contact's largest hour in the same run, and at least 10 kWh), which older versions could leave after a drop. The first hour of each such stretch may count as none. The notification lists the days kept and how many hours were left out, so you can check those days in the Energy Dashboard.
+
+It makes one request to Contact per day, so a year takes a few minutes. It runs in the background: a notification shows progress and, at the end, says which days were rebuilt. If a day can't be fetched or Contact refuses the password, nothing is changed and the notification says why (naming the day, if a day failed), so you can run it again later. If the first days fail, they may be before your account started: try fewer days.
+
+Gas isn't rebuilt: every update already rewrites the last 24 months of gas.
 
 ## Upgrading
 
@@ -161,6 +178,9 @@ Older versions also had a "Contact Energy Usage" sensor with a `total` state cla
 | Log shows "Failed to fetch … usage … HTTP 502" on every update and no new data (2.1.2 or earlier) | Those versions never signed in again after Contact's sign-in expired. Update |
 | Gas shows no data | Turn on **Track gas usage** in **Configure**. See the gas limitation below if it's still empty |
 | Older days look too low after upgrading from 2.0.1 or earlier | Raise **Days of usage history** in **Configure** (see [Upgrading](#upgrading)) |
+| Negative bars, or missing days, in the Energy Dashboard | Usually history written by an older version. Run [Rebuild history](#rebuild-history) with enough days to reach the oldest one |
+| A repair says "Contact Energy usage for *a date* can't be loaded" | Contact didn't supply that day, so the days after it are waiting (nothing is skipped). It's tried again at the next update or restart, and the repair goes once the day loads. If it stays for a few days, check that day on Contact's website and open an issue |
+| "Contact Energy is already loading or rebuilding usage history" | History is still loading or a rebuild is running. Wait for its notification to say it's finished, then try again |
 
 ### Known limitations
 

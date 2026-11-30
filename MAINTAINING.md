@@ -60,7 +60,7 @@ Use a patch version (2.2.1) for fixes, a minor version (2.3.0) for new features 
 
 These protect users' Contact Energy logins as much as the code, since everyone who installs a release runs it with their password. Check they're still on now and then:
 
-- **Ruleset "main: require CI":** Lint, Tests, Hassfest and HACS must pass; no force-pushes or deleting `main`. Admins can bypass.
-- **Tag ruleset:** release tags can't be moved or deleted (admins can bypass to remove a mistaken tag), so a release always installs the code it was built from.
+- **Ruleset "main":** changes go through a pull request; Lint, Tests, Hassfest and HACS must pass; no deleting or force-pushing `main`. Admins can bypass.
+- **Ruleset "release-tags":** `v*` and `V*` tags can't be created, moved or deleted except by admins, so a release always installs the code it was built from. That's why pushing a release tag reports "Bypassed rule violations": it's expected.
 - **Immutable releases:** published releases and their zips can't be changed.
 - **Private vulnerability reporting**, **Dependabot security updates**, **secret scanning with push protection** and **CodeQL default setup** are on (Settings → Security).

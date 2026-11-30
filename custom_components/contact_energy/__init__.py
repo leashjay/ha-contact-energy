@@ -7,15 +7,26 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers.typing import ConfigType
 
 from .api import ContactEnergyClient
 from .const import DOMAIN, TITLE
 from .coordinator import ContactEnergyConfigEntry, ContactEnergyCoordinator
+from .history import async_delete_stuck_day_issue
+from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the actions, which exist whether or not the entry is loaded."""
+    async_setup_services(hass)
+    return True
 
 
 async def async_setup_entry(
@@ -43,7 +54,8 @@ async def async_setup_entry(
 async def async_unload_entry(
     hass: HomeAssistant, entry: ContactEnergyConfigEntry
 ) -> bool:
-    """Unload a config entry; the backfill task is cancelled with it."""
+    """Unload a config entry; a backfill or rebuild task is cancelled with it."""
+    async_delete_stuck_day_issue(hass)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
