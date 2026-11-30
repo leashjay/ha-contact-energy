@@ -1,11 +1,16 @@
 """Tests for setting up, unloading and migrating the integration."""
 
+import asyncio
 from collections.abc import Generator
 from datetime import timedelta
+import json
 import logging
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
+import yaml
 from homeassistant.config_entries import (
     SOURCE_IGNORE,
     SOURCE_REAUTH,
@@ -14,12 +19,18 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_get_all_descriptions
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.contact_energy import async_migrate_entry
 from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
-from custom_components.contact_energy.const import DOMAIN, RECENT_DAYS
+from custom_components.contact_energy.const import (
+    DOMAIN,
+    MAX_USAGE_DAYS,
+    RECENT_DAYS,
+)
 from custom_components.contact_energy.coordinator import ContactEnergyCoordinator
 
 from .common import FakeClient
@@ -368,3 +379,178 @@ class TestMigration:
     async def test_migrate_entry_refuses_newer_versions_directly(self, hass):
         entry = MockConfigEntry(domain=DOMAIN, version=2, data={"email": EMAIL})
         assert await async_migrate_entry(hass, entry) is False
+
+
+# ---------------------------------------------------------------------------
+# The rebuild_history action
+# ---------------------------------------------------------------------------
+
+
+async def rebuild(hass: HomeAssistant, **data) -> None:
+    await hass.services.async_call(DOMAIN, "rebuild_history", data, blocking=True)
+
+
+@pytest.fixture
+def rebuild_days() -> Generator[list[int]]:
+    """Stop the rebuild before it fetches anything; yields the days asked for."""
+    asked: list[int] = []
+
+    async def record_days(self, days: int) -> None:
+        asked.append(days)
+
+    with patch.object(ContactEnergyCoordinator, "_async_rebuild", record_days):
+        yield asked
+
+
+@pytest.fixture
+def stuck_rebuild() -> Generator[asyncio.Event]:
+    """A rebuild that runs until unloaded; yields an event set once it starts."""
+    started = asyncio.Event()
+
+    async def never_finishes(self, days: int) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(ContactEnergyCoordinator, "_async_rebuild", never_finishes):
+        yield started
+
+
+class TestRebuildAction:
+    async def test_registered_with_its_description(self, hass):
+        await setup(hass, make_entry(hass))
+
+        assert hass.services.has_service(DOMAIN, "rebuild_history")
+        description = (await async_get_all_descriptions(hass))[DOMAIN][
+            "rebuild_history"
+        ]
+        assert description["fields"]["days"]["selector"] == {
+            "number": {
+                "min": 1,
+                "max": MAX_USAGE_DAYS,
+                "step": 1,
+                "mode": "box",
+                "unit_of_measurement": "days",
+            }
+        }
+        assert description["fields"]["days"]["required"] is False
+
+    async def test_refused_when_not_loaded(self, hass, client):
+        client.errors["sign_in"] = CannotConnect()
+        await setup(hass, make_entry(hass))
+
+        with pytest.raises(ServiceValidationError) as err:
+            await rebuild(hass)
+
+        assert err.value.translation_key == "not_loaded"
+        assert str(err.value) == (
+            "Contact Energy isn't loaded. Check it's set up and signed in under "
+            "Settings → Devices & services, then try again"
+        )
+
+    async def test_refused_after_unloading(self, hass):
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.config_entries.async_unload(entry.entry_id)
+
+        with pytest.raises(ServiceValidationError) as err:
+            await rebuild(hass)
+        assert err.value.translation_key == "not_loaded"
+
+    async def test_refused_while_history_loads(self, hass):
+        async def never_finishes(self):
+            await asyncio.Event().wait()
+
+        with patch.object(ContactEnergyCoordinator, "async_backfill", never_finishes):
+            entry = make_entry(hass, options={"usage_days": 30})
+            await setup(hass, entry)
+
+            with pytest.raises(ServiceValidationError) as err:
+                await rebuild(hass)
+            await hass.config_entries.async_unload(entry.entry_id)
+
+        assert err.value.translation_key == "already_running"
+        assert str(err.value) == (
+            "Contact Energy is already loading or rebuilding usage history. Wait "
+            "for it to finish, then try again"
+        )
+
+    async def test_refused_while_rebuilding(self, hass, stuck_rebuild):
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        await rebuild(hass)
+        await stuck_rebuild.wait()
+        with pytest.raises(ServiceValidationError) as err:
+            await rebuild(hass)
+
+        assert err.value.translation_key == "already_running"
+
+    async def test_runs_in_the_background_until_unloaded(self, hass, stuck_rebuild):
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        coordinator = entry.runtime_data
+
+        # Returns while the rebuild is still running.
+        await asyncio.wait_for(rebuild(hass), timeout=5)
+        await stuck_rebuild.wait()
+        assert coordinator.history_busy
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert not coordinator.history_busy
+
+    @pytest.mark.parametrize(
+        ("data", "options", "expected"),
+        [
+            ({}, {}, 5),
+            ({}, {"usage_days": 30}, 30),
+            ({"days": 12}, {}, 12),
+            ({"days": "12"}, {}, 12),
+            ({"days": 0}, {}, 1),
+            ({"days": 1000}, {}, MAX_USAGE_DAYS),
+        ],
+        ids=["setup days", "option days", "days", "text", "too few", "too many"],
+    )
+    async def test_days(self, hass, rebuild_days, data, options, expected):
+        await setup(hass, make_entry(hass, options=options))
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        await rebuild(hass, **data)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert rebuild_days == [expected]
+
+    async def test_days_must_be_a_number(self, hass, rebuild_days):
+        await setup(hass, make_entry(hass))
+        with pytest.raises(vol.Invalid):
+            await rebuild(hass, days="a week")
+        assert rebuild_days == []
+
+    async def test_fetches_the_days_and_writes_them(self, hass, client):
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        client.days.clear()
+
+        await rebuild(hass, days=3)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        today = client.days[-1] + timedelta(days=1)
+        assert client.days == [today - timedelta(days=d) for d in (3, 2, 1)]
+        assert not entry.runtime_data.history_busy
+
+
+def test_action_and_errors_are_translated():
+    """Hassfest checks the format; this checks nothing is missing or stale."""
+    folder = Path(__file__).parents[1] / "custom_components" / DOMAIN
+    strings = json.loads((folder / "strings.json").read_text(encoding="utf-8"))
+    english = json.loads((folder / "translations/en.json").read_text(encoding="utf-8"))
+    actions = yaml.safe_load((folder / "services.yaml").read_text(encoding="utf-8"))
+
+    assert english == strings
+    assert set(strings["services"]) == set(actions)
+    for name, action in actions.items():
+        assert set(strings["services"][name]["fields"]) == set(action["fields"])
+    assert set(strings["exceptions"]) == {"not_loaded", "already_running"}

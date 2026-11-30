@@ -1,0 +1,464 @@
+"""Tests for rebuilding electricity history (the rebuild_history action's work)."""
+
+import asyncio
+from datetime import UTC, timedelta
+from unittest.mock import patch
+
+import pytest
+from homeassistant.config_entries import SOURCE_REAUTH
+
+from custom_components.contact_energy import coordinator as coordinator_module
+from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
+from custom_components.contact_energy.const import (
+    DOLLAR_STATISTIC_ID,
+    DOMAIN,
+    GAS_KWH_STATISTIC_ID,
+    KWH_STATISTIC_ID,
+    OFFPEAK_KWH_STATISTIC_ID,
+    RECENT_DAYS,
+)
+from custom_components.contact_energy.coordinator import (
+    REBUILD_NOTIFICATION_ID,
+    contact_midnight,
+)
+from custom_components.contact_energy.statistics import async_publish
+
+from .common import FakeClient, hour_point
+from .conftest import HA_FIXTURES
+from .test_coordinator import (
+    NOW,
+    TODAY,
+    assert_rows,
+    days_back,
+    every_hour,
+    make_coordinator,
+    real,
+    record,
+    recorded,
+)
+
+pytestmark = HA_FIXTURES
+
+ELECTRICITY = (KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID, OFFPEAK_KWH_STATISTIC_ID)
+DAYS = days_back(10)
+WINDOW_START = contact_midnight(DAYS[0])
+BEFORE = WINDOW_START - timedelta(hours=1)
+BASELINES = {KWH_STATISTIC_ID: 100.0, DOLLAR_STATISTIC_ID: 40.0}
+BASELINES[OFFPEAK_KWH_STATISTIC_ID] = 7.0
+# A row after the last hour Contact has (yesterday 12:00): left alone.
+TAIL = (contact_midnight(DAYS[-1]) + timedelta(hours=20), 1000.0)
+
+
+@pytest.fixture
+async def nz(recorder_mock, hass, freezer):
+    """New Zealand time, at noon on TODAY."""
+    await hass.config.async_set_time_zone("Pacific/Auckland")
+    freezer.move_to(NOW)
+
+
+def at(day_index, hour):
+    return contact_midnight(DAYS[day_index]) + timedelta(hours=hour)
+
+
+def two_points(day, *, morning="1.0"):
+    """Midnight: paid, part off-peak. Noon: free and all off-peak."""
+    return [
+        hour_point(day, 0, morning, dollars="0.50", offpeak="0.40"),
+        hour_point(day, 12, "2.0", dollars=None, offpeak="2.0"),
+    ]
+
+
+def contact_with_usage():
+    client = FakeClient()
+    client.hourly = {d: two_points(d) for d in DAYS}
+    return client
+
+
+def expected_usage(days=DAYS):
+    """What each hour adds to each statistic, for two_points on these days."""
+    usage = {s: {} for s in ELECTRICITY}
+    for d in days:
+        midnight, noon = contact_midnight(d), contact_midnight(d) + timedelta(hours=12)
+        usage[KWH_STATISTIC_ID] |= {midnight: 1.0, noon: 2.0}
+        usage[DOLLAR_STATISTIC_ID] |= {midnight: 0.50, noon: 0.0}
+        usage[OFFPEAK_KWH_STATISTIC_ID] |= {midnight: 0.40, noon: 2.0}
+    return usage
+
+
+async def seed_corrupted_history(hass):
+    """History as older versions left it: negative steps, stale rows in
+    hours without usage, three days missing, and a row past the data."""
+    await record(
+        hass,
+        KWH_STATISTIC_ID,
+        [
+            (BEFORE, 100.0),
+            (at(0, 0), 101.0),
+            (at(0, 5), 500.0),  # stale, in an hour without usage
+            (at(1, 0), 50.0),  # negative step
+            (at(1, 12), 60.0),
+            (at(2, 0), 61.0),
+            # DAYS[3:6] missing
+            (at(7, 3), 0.0),  # stale zero
+            (at(8, 0), 70.0),
+            TAIL,
+        ],
+    )
+    await record(
+        hass,
+        DOLLAR_STATISTIC_ID,
+        [(BEFORE, 40.0), (at(0, 5), 999.0), (at(2, 0), 1.0)],
+    )
+    await record(
+        hass,
+        OFFPEAK_KWH_STATISTIC_ID,
+        [(BEFORE, 7.0), (at(3, 7), -5.0), (at(9, 0), 3.0)],
+    )
+
+
+async def all_rows(hass):
+    return {s: await recorded(hass, s) for s in ELECTRICITY}
+
+
+async def assert_never_drops(hass):
+    for statistic_id in ELECTRICITY:
+        sums = [v for _, v in await recorded(hass, statistic_id)]
+        assert all(b >= a - 1e-9 for a, b in zip(sums, sums[1:])), statistic_id
+
+
+async def assert_every_hour_recorded(hass, first, last):
+    for statistic_id in ELECTRICITY:
+        starts = [
+            t.astimezone(UTC)
+            for t, _ in await recorded(hass, statistic_id)
+            if first <= t <= last
+        ]
+        hours = int((last - first).total_seconds() // 3600) + 1
+        assert starts == [
+            first.astimezone(UTC) + timedelta(hours=h) for h in range(hours)
+        ], statistic_id
+
+
+@pytest.mark.usefixtures("nz")
+class TestRebuild:
+    async def test_rewrites_every_hour_of_corrupted_history(self, hass):
+        await seed_corrupted_history(hass)
+        client = contact_with_usage()
+
+        await make_coordinator(hass, client, usage_days=90).async_rebuild(10)
+
+        assert client.days == DAYS
+        usage = expected_usage()
+        for statistic_id in ELECTRICITY:
+            expected = [(BEFORE, BASELINES[statistic_id])] + every_hour(
+                WINDOW_START, usage[statistic_id], BASELINES[statistic_id]
+            )
+            if statistic_id == KWH_STATISTIC_ID:
+                expected.append(TAIL)
+            assert_rows(await recorded(hass, statistic_id), expected)
+        # Nine whole days, then yesterday to noon.
+        assert len(every_hour(WINDOW_START, usage[KWH_STATISTIC_ID])) == 9 * 24 + 13
+        await assert_never_drops(hass)
+
+    async def test_first_days_without_usage_are_rewritten_too(self, hass):
+        """Unlike a refresh, the rebuild trusts Contact from the window's
+        first midnight, so stale rows there are replaced."""
+        await record(hass, KWH_STATISTIC_ID, [(BEFORE, 100.0), (at(0, 5), 500.0)])
+        client = FakeClient()
+        client.hourly = {d: two_points(d) for d in DAYS[2:]}
+
+        await make_coordinator(hass, client).async_rebuild(10)
+
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            [(BEFORE, 100.0)]
+            + every_hour(
+                WINDOW_START,
+                expected_usage(DAYS[2:])[KWH_STATISTIC_ID],
+                base=100.0,
+            ),
+        )
+
+    async def test_baseline_found_beyond_the_usual_lookback(self, hass):
+        old = WINDOW_START - timedelta(days=100)
+        await record(hass, KWH_STATISTIC_ID, [(old, 100.0)])
+        client = contact_with_usage()
+
+        await make_coordinator(hass, client).async_rebuild(10)
+
+        rows = await recorded(hass, KWH_STATISTIC_ID)
+        assert rows[0] == (old, 100.0)
+        assert rows[1] == (WINDOW_START, 101.0)
+
+    @pytest.mark.parametrize("error", [CannotConnect(), NoAccount()])
+    @pytest.mark.parametrize("seeded", [True, False], ids=["history", "no history"])
+    async def test_a_failing_day_changes_nothing(self, hass, error, seeded):
+        """All or nothing, even with nothing recorded after the failed day
+        (where a refresh would write the days before it)."""
+        if seeded:
+            await seed_corrupted_history(hass)
+        before = await all_rows(hass)
+        client = contact_with_usage()
+        client.errors[DAYS[6]] = error
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+
+        assert client.days == DAYS[:7]
+        assert await all_rows(hass) == before
+        call = notify.async_create.call_args
+        assert call.args[1] == (
+            f"Rebuilding stopped: Contact Energy couldn't supply usage for "
+            f"{DAYS[6]}. Nothing was changed. Try again later."
+        )
+        assert call.kwargs == {
+            "title": "Contact Energy — rebuilding usage history failed",
+            "notification_id": REBUILD_NOTIFICATION_ID,
+        }
+
+    async def test_a_failing_first_day_is_never_skipped(self, hass):
+        """A refresh skips leading failures for a new account; a rebuild
+        would then leave rows on those days out of step."""
+        client = contact_with_usage()
+        client.errors[DAYS[0]] = CannotConnect()
+
+        await make_coordinator(hass, client).async_rebuild(10)
+
+        assert client.days == DAYS[:1]
+        assert await all_rows(hass) == {s: [] for s in ELECTRICITY}
+
+    async def test_refused_password_asks_to_sign_in_and_changes_nothing(self, hass):
+        await seed_corrupted_history(hass)
+        before = await all_rows(hass)
+        client = contact_with_usage()
+        client.errors[DAYS[3]] = InvalidAuth()
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(10)
+        await hass.async_block_till_done()
+
+        assert await all_rows(hass) == before
+        flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+        assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
+        assert (
+            "refused the password. Nothing was changed"
+            in (notify.async_create.call_args.args[1])
+        )
+
+    async def test_unexpected_error_is_reported(self, hass, caplog):
+        await seed_corrupted_history(hass)
+        before = await all_rows(hass)
+        client = contact_with_usage()
+        coordinator = make_coordinator(hass, client)
+
+        with (
+            patch.object(coordinator_module, "persistent_notification") as notify,
+            patch.object(
+                coordinator, "_async_write_electricity", side_effect=RuntimeError
+            ),
+        ):
+            await coordinator.async_rebuild(10)
+
+        assert await all_rows(hass) == before
+        assert "Rebuilding usage history failed" in caplog.text
+        assert notify.async_create.call_args.kwargs["title"] == (
+            "Contact Energy — rebuilding usage history failed"
+        )
+        assert coordinator.history_busy is False
+
+    async def test_progress_then_a_finished_notification(self, hass):
+        client = FakeClient()
+        days = days_back(40)
+        client.hourly = {d: two_points(d) for d in days}
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, client).async_rebuild(40)
+
+        calls = notify.async_create.call_args_list
+        assert [c.args[1] for c in calls] == [
+            "Fetched 1 of 40 days (2%).",
+            "Fetched 21 of 40 days (52%).",
+            "Fetched 40 of 40 days (100%).",
+            f"Rebuilt electricity usage and cost for 40 days, {days[0]} to {days[-1]}.",
+        ]
+        assert [c.kwargs["title"] for c in calls] == [
+            "Contact Energy — rebuilding usage history"
+        ] * 3 + ["Contact Energy — usage history rebuilt"]
+        assert {c.kwargs["notification_id"] for c in calls} == {REBUILD_NOTIFICATION_ID}
+        notify.async_dismiss.assert_not_called()
+
+    async def test_no_usage_at_all_changes_nothing(self, hass):
+        await seed_corrupted_history(hass)
+        before = await all_rows(hass)
+
+        with patch.object(coordinator_module, "persistent_notification") as notify:
+            await make_coordinator(hass, FakeClient()).async_rebuild(10)
+
+        assert await all_rows(hass) == before
+        assert notify.async_create.call_args.args[1] == (
+            f"Contact Energy returned no usage from {DAYS[0]} to {DAYS[-1]}, so "
+            "nothing was changed."
+        )
+
+    @pytest.mark.parametrize(("days", "fetched"), [(0, 1), (-3, 1), (1000, 365)])
+    async def test_days_are_clamped(self, hass, days, fetched):
+        client = FakeClient()
+        await make_coordinator(hass, client).async_rebuild(days)
+        assert len(client.days) == fetched
+        assert client.days[-1] == TODAY - timedelta(days=1)
+
+    async def test_gas_is_not_touched(self, hass):
+        gas_rows = [(contact_midnight(DAYS[0]), 5.0)]
+        await record(hass, GAS_KWH_STATISTIC_ID, gas_rows)
+        client = FakeClient(gas=True)
+        client.hourly = {d: two_points(d) for d in DAYS}
+
+        await make_coordinator(
+            hass, client, enable_gas=True, gas_price_per_kwh=0.2
+        ).async_rebuild(10)
+
+        assert client.gas_requests == []
+        assert await recorded(hass, GAS_KWH_STATISTIC_ID) == gas_rows
+
+    async def test_busy_while_running_and_cleared_after(self, hass):
+        coordinator = make_coordinator(hass, contact_with_usage())
+        seen = []
+
+        async def refresh(*args, **kwargs):
+            seen.append(coordinator.history_busy)
+            return False
+
+        with patch.object(coordinator, "_async_refresh_electricity", refresh):
+            await coordinator.async_rebuild(10)
+        assert seen == [True]
+        assert coordinator.history_busy is False
+
+    async def test_cancelling_dismisses_progress_and_clears_busy(self, hass):
+        coordinator = make_coordinator(hass, contact_with_usage())
+        started = asyncio.Event()
+
+        async def never_finishes(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(coordinator, "_async_refresh_electricity", never_finishes),
+            patch.object(coordinator_module, "persistent_notification") as notify,
+        ):
+            task = hass.async_create_task(coordinator.async_rebuild(10))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        notify.async_dismiss.assert_called_once_with(hass, REBUILD_NOTIFICATION_ID)
+        assert coordinator.history_busy is False
+
+    async def test_a_refresh_waits_for_the_rebuild(self, hass):
+        """Both rewrite the same statistics from a baseline read first."""
+        events: list[str] = []
+        client = contact_with_usage()
+        client.events = events
+        coordinator = make_coordinator(hass, client, usage_days=10)
+
+        def publish(*args):
+            events.append("publish")
+            async_publish(*args)
+
+        with patch.object(coordinator_module, "async_publish", publish):
+            await asyncio.gather(
+                coordinator.async_rebuild(10), coordinator._async_update_data()
+            )
+
+        assert events == (
+            ["fetch"] * 10 + ["publish"] * 3 + ["fetch"] * RECENT_DAYS + ["publish"] * 3
+        )
+
+
+@pytest.mark.usefixtures("nz")
+class TestAfterARebuild:
+    async def test_refreshes_stay_continuous(self, hass, freezer):
+        """Refreshes after a rebuild, including Contact revising a day (an
+        hour going to zero, a new hour) and new days arriving, never leave a
+        negative change or a missing hour."""
+        await seed_corrupted_history(hass)
+        client = contact_with_usage()
+        coordinator = make_coordinator(hass, client, usage_days=90)
+        await coordinator.async_rebuild(10)
+        rebuilt = await all_rows(hass)
+
+        await coordinator._async_update_data()
+        assert await all_rows(hass) == rebuilt
+
+        revised = DAYS[-2]
+        client.hourly[revised] = [
+            hour_point(revised, 0, "3.0", dollars="1.00", offpeak="0.00"),
+            hour_point(revised, 20, "0.5", dollars="0.10", offpeak="0.5"),
+        ]
+        await coordinator._async_update_data()
+        await assert_never_drops(hass)
+        await assert_every_hour_recorded(hass, WINDOW_START, at(9, 12))
+        rows = dict(await recorded(hass, KWH_STATISTIC_ID))
+        assert rows[at(8, 12)] == rows[at(8, 0)]
+        assert rows[at(8, 20)] == rows[at(8, 0)] + 0.5
+
+        for _ in range(3):
+            freezer.tick(timedelta(days=1))
+            yesterday = coordinator_module.contact_today() - timedelta(days=1)
+            client.hourly[yesterday] = two_points(yesterday)
+            await coordinator._async_update_data()
+            await assert_never_drops(hass)
+            await assert_every_hour_recorded(
+                hass, WINDOW_START, contact_midnight(yesterday) + timedelta(hours=12)
+            )
+
+        total = 100.0 + 3.0 * 12 + (3.0 + 0.5)
+        assert (await recorded(hass, KWH_STATISTIC_ID))[-1][1] == pytest.approx(total)
+
+    async def test_next_start_does_not_reload_or_refill(self, hass):
+        client = contact_with_usage()
+        coordinator = make_coordinator(hass, client, usage_days=10)
+        await coordinator.async_rebuild(10)
+        rebuilt = await all_rows(hass)
+        client.days.clear()
+
+        await coordinator.async_load_history()
+
+        assert client.days == []
+        assert await all_rows(hass) == rebuilt
+
+
+# ---------------------------------------------------------------------------
+# End to end: the real client against a mocked Contact API
+# ---------------------------------------------------------------------------
+
+
+async def test_rebuild_with_the_real_client(
+    recorder_mock, hass, freezer, requests_mock
+):
+    from .test_coordinator import MockContact
+
+    await hass.config.async_set_time_zone("UTC")
+    freezer.move_to(NOW)
+    contact = MockContact(requests_mock)
+    await seed_corrupted_history(hass)
+    coordinator = real(hass, usage_days=90)
+
+    await coordinator.async_rebuild(10)
+
+    # Signing in first probes one day to find the electricity contract.
+    assert contact.usage_days()[1:] == DAYS
+    assert contact.login.call_count == 1
+    rows = await recorded(hass, KWH_STATISTIC_ID)
+    # Contact has 1 kWh every hour of the ten days; the tail row is after
+    # the last of them.
+    assert_rows(
+        rows,
+        [(BEFORE, 100.0)]
+        + every_hour(
+            WINDOW_START,
+            {WINDOW_START + timedelta(hours=h): 1.0 for h in range(240)},
+            base=100.0,
+        ),
+    )
+    await assert_never_drops(hass)

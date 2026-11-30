@@ -44,5 +44,25 @@
                 }
             }
         }
+    },
+    "exceptions": {
+        "not_loaded": {
+            "message": "Contact Energy isn't loaded. Check it's set up and signed in under Settings → Devices & services, then try again"
+        },
+        "already_running": {
+            "message": "Contact Energy is already loading or rebuilding usage history. Wait for it to finish, then try again"
+        }
+    },
+    "services": {
+        "rebuild_history": {
+            "name": "Rebuild history",
+            "description": "Fetches your electricity usage again and rewrites every hour of it, fixing negative bars and gaps left by older versions. Runs in the background and makes one request to Contact Energy per day; a notification says when it's done. If any day can't be fetched, nothing is changed.",
+            "fields": {
+                "days": {
+                    "name": "Days",
+                    "description": "How many days back to rebuild, ending yesterday. Defaults to the integration's days of usage history."
+                }
+            }
+        }
     }
 }

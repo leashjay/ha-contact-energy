@@ -1,0 +1,7 @@
+{
+    "services": {
+        "rebuild_history": {
+            "service": "mdi:database-refresh"
+        }
+    }
+}
