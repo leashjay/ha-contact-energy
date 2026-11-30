@@ -27,11 +27,11 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
-      # Only ruff, at the version requirements-test.txt pins: the rest of that
-      # file is the Home Assistant test harness, which lint doesn't need.
-      - run: pip install "$(grep '^ruff==' requirements-test.txt)"
+      # Only ruff and actionlint from requirements-test.txt, not the test harness.
+      - run: pip install "$(grep '^ruff==' requirements-test.txt)" "$(grep '^actionlint-py==' requirements-test.txt)"
       - run: ruff check .
       - run: ruff format --check .
+      - run: actionlint -color
 
   tests:
     name: Tests
@@ -47,4 +47,8 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-test.txt
       - run: pip install -r requirements-test.txt
-      - run: pytest tests/ -v --tb=short
+      - run: >-
+          pytest tests/ -v --tb=short
+          --cov=custom_components/contact_energy
+          --cov-report=term-missing:skip-covered
+          --cov-fail-under=95
