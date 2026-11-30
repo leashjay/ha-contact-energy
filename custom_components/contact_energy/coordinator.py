@@ -395,19 +395,32 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
             contact_midnight(contact_today() + timedelta(days=2)),
         )
 
-    async def _async_write_electricity(self, points: list[HourlyPoint]) -> None:
-        """Rewrite the hours from the earliest point on, continuing the totals.
+    async def _async_write_electricity(
+        self, points: list[HourlyPoint], first_hour: datetime | None = None
+    ) -> None:
+        """Rewrite every hour from first_hour to the last point, continuing the totals.
 
-        The totals continue from what was recorded before the earliest point
+        first_hour defaults to the start of the New Zealand day of the
+        earliest point. Hours without usage are written too, carrying the
+        totals forward, so no row recorded earlier in the range (by an older
+        version, or before Contact revised a day) is left behind with a total
+        out of step with the rows around it. Hours after the last point are
+        left alone: their usage isn't available yet. Days before the earliest
+        point are left alone too unless first_hour is given, so a day Contact
+        returns nothing for at the start of a refresh can't wipe what's
+        recorded for it.
+
+        The totals continue from what was recorded before the earliest hour
         actually written, not from a computed window start: points carry their
         own times, and a window start that falls after the first point would
         count those hours twice.
         """
-        points = sorted(points, key=lambda p: p.start)
-        baselines = await async_baseline_sums(
-            self.hass, _ELECTRICITY_IDS, points[0].start
-        )
-        kwh, dollars, offpeak = electricity_statistics(points, baselines)
+        earliest = min(p.start for p in points)
+        if first_hour is None:
+            first_hour = contact_midnight(earliest.astimezone(CONTACT_TIME_ZONE).date())
+        first_hour = min(first_hour, earliest)
+        baselines = await async_baseline_sums(self.hass, _ELECTRICITY_IDS, first_hour)
+        kwh, dollars, offpeak = electricity_statistics(points, baselines, first_hour)
         kwh_unit = UnitOfEnergy.KILO_WATT_HOUR
         async_publish(
             self.hass, KWH_STATISTIC_ID, "Electricity Usage", kwh_unit, "energy", kwh

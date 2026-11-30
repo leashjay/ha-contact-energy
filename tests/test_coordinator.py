@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import time
 from unittest.mock import AsyncMock, patch
 
@@ -133,6 +133,28 @@ def local_midnight(day: date) -> datetime:
     return contact_midnight(day)
 
 
+def every_hour(first, usage, base=0.0):
+    """Expected (start, sum) rows when every hour from `first` to the last
+    hour in `usage` is written: usage maps an hour's start to what it adds,
+    and every other hour carries the total forward."""
+    usage = {t.astimezone(UTC): v for t, v in usage.items()}
+    rows, total, hour = [], base, first.astimezone(UTC)
+    while hour <= max(usage):
+        total += usage.get(hour, 0.0)
+        rows.append((hour, total))
+        hour += timedelta(hours=1)
+    return rows
+
+
+def assert_rows(rows, expected):
+    # Compared in UTC: Python never counts times in a repeated (daylight
+    # saving) hour equal across time zones.
+    assert [t.astimezone(UTC) for t, _ in rows] == [
+        t.astimezone(UTC) for t, _ in expected
+    ]
+    assert [v for _, v in rows] == pytest.approx([v for _, v in expected])
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
@@ -218,14 +240,19 @@ class TestRefreshElectricity:
 
         await make_coordinator(hass, client, usage_days=2)._async_update_data()
 
-        kwh = await recorded(hass, KWH_STATISTIC_ID)
-        assert [v for _, v in kwh] == pytest.approx([1.0, 3.0, 6.0])
-        assert kwh[0][0] == local_midnight(d1)
-        assert [v for _, v in await recorded(hass, DOLLAR_STATISTIC_ID)] == (
-            pytest.approx([0.50, 1.50])
+        m1, m2 = local_midnight(d1), local_midnight(d2)
+        h1 = m2 + timedelta(hours=1)
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            every_hour(m1, {m1: 1.0, m2: 2.0, h1: 3.0}),
         )
-        assert [v for _, v in await recorded(hass, OFFPEAK_KWH_STATISTIC_ID)] == (
-            pytest.approx([0.4, 2.4])
+        assert_rows(
+            await recorded(hass, DOLLAR_STATISTIC_ID),
+            every_hour(m1, {m1: 0.50, m2: 0.0, h1: 1.00}),
+        )
+        assert_rows(
+            await recorded(hass, OFFPEAK_KWH_STATISTIC_ID),
+            every_hour(m1, {m1: 0.4, m2: 2.0, h1: 0.0}),
         )
 
     async def test_continues_from_the_total_recorded_before_the_window(self, hass):
@@ -243,6 +270,39 @@ class TestRefreshElectricity:
 
         assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == [500.0, 502.0]
 
+    async def test_every_hour_is_rewritten_up_to_the_last_point(self, hass):
+        """A row recorded earlier in an hour that now has no usage (an older
+        version's, or from before Contact revised the day) would be out of
+        step with the rows around it: a negative bar in the Energy Dashboard."""
+        day = TODAY - timedelta(days=1)
+        midnight = local_midnight(day)
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [
+                (midnight - timedelta(hours=1), 10.0),
+                (midnight + timedelta(hours=1), 99.0),
+                (midnight + timedelta(hours=2), 3.0),
+                (midnight + timedelta(hours=9), 77.0),
+            ],
+        )
+        client = FakeClient()
+        client.hourly = {day: [hour_point(day, 0, "1.0"), hour_point(day, 5, "2.0")]}
+
+        await make_coordinator(hass, client, usage_days=1)._async_update_data()
+
+        # Hours after the last point (no usage from Contact yet) are left.
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            [(midnight - timedelta(hours=1), 10.0)]
+            + every_hour(
+                midnight,
+                {midnight: 1.0, midnight + timedelta(hours=5): 2.0},
+                base=10.0,
+            )
+            + [(midnight + timedelta(hours=9), 77.0)],
+        )
+
     async def test_publishes_all_three_statistics(self, hass):
         client = FakeClient()
         day = TODAY - timedelta(days=1)
@@ -255,7 +315,7 @@ class TestRefreshElectricity:
             (DOLLAR_STATISTIC_ID, "Electricity Cost", "NZD", None),
             (OFFPEAK_KWH_STATISTIC_ID, "Special Rates", "kWh", "energy"),
         ]
-        assert [len(c.args[5]) for c in publish.call_args_list] == [1, 0, 0]
+        assert [len(c.args[5]) for c in publish.call_args_list] == [1, 1, 1]
 
     async def test_nothing_fetched_writes_nothing(self, hass):
         with patch.object(coordinator_module, "async_publish") as publish:
@@ -585,11 +645,15 @@ class TestBackfill:
 
         await make_coordinator(hass, client, usage_days=10).async_backfill()
 
-        assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == [
-            100.0,
-            101.5,
-            103.0,
-        ]
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            [(start - timedelta(hours=1), 100.0)]
+            + every_hour(
+                start,
+                {local_midnight(d) + timedelta(hours=3): 1.5 for d in days},
+                base=100.0,
+            ),
+        )
 
     async def test_shows_and_dismisses_progress(self, hass):
         with patch.object(coordinator_module, "persistent_notification") as notify:
@@ -638,9 +702,7 @@ class TestBackfill:
         await coordinator._async_update_data()
 
         assert client.days == days[9:]
-        assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == [
-            float(n) for n in range(1, 31)
-        ]
+        await assert_continuous(hass, days)
 
     async def test_refused_password_starts_reauth(self, hass):
         client = FakeClient()
@@ -776,9 +838,17 @@ class TestOutages:
         await filling(hass, client, usage_days=90)._async_update_data()
 
         assert client.days == days
-        assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == [
-            50.0 + n for n in range(21)
-        ]
+        # The day of the newest recorded hour returned nothing: its rows are
+        # kept, and the rewrite starts at the first day with usage.
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            [(contact_midnight(last_day) + timedelta(hours=23), 50.0)]
+            + every_hour(
+                contact_midnight(days[1]),
+                {contact_midnight(d): 1.0 for d in days[1:]},
+                base=50.0,
+            ),
+        )
 
     async def test_gap_filling_is_bounded_by_the_configured_days(self, hass):
         await record(
@@ -882,10 +952,12 @@ async def setup_then_history(coordinator):
 
 
 async def assert_continuous(hass, days):
-    """One row per day, each 1 kWh more than the one before."""
-    rows = await recorded(hass, KWH_STATISTIC_ID)
-    assert [t for t, _ in rows] == [contact_midnight(d) for d in days]
-    assert [v for _, v in rows] == [float(n) for n in range(1, len(days) + 1)]
+    """Every hour from the first day to the last day's midnight is recorded,
+    adding 1 kWh at each midnight, and nothing else."""
+    assert_rows(
+        await recorded(hass, KWH_STATISTIC_ID),
+        every_hour(contact_midnight(days[0]), {contact_midnight(d): 1.0 for d in days}),
+    )
 
 
 @pytest.mark.usefixtures("nz")
@@ -942,7 +1014,12 @@ class TestHistoryAfterSetup:
         first, second = days_back(61)[:31], days_back(31)
         assert client.days == first + second
         rows = await recorded(hass, KWH_STATISTIC_ID)
-        assert [v for _, v in rows[-61:]] == [float(n) for n in range(1, 62)]
+        expected = [(contact_midnight(last), 1.0)] + every_hour(
+            contact_midnight(last + timedelta(days=1)),
+            {contact_midnight(d): 1.0 for d in days_back(60)},
+            base=1.0,
+        )
+        assert_rows(rows[-len(expected) :], expected)
 
     async def test_a_failed_backfill_writes_nothing_and_reruns_next_start(self, hass):
         """Its totals would end above those the setup refresh wrote, which
@@ -1023,9 +1100,13 @@ class TestFailingDays:
         client.hourly[bad] = [hour_point(bad, 0, "5.0")]
         del client.errors[bad]
         await coordinator._async_update_data()
-        rows = await recorded(hass, KWH_STATISTIC_ID)
+        sums = dict(await recorded(hass, KWH_STATISTIC_ID))
         # 37 before it, then 5 on the recovered day, then 1 a day.
-        assert [v for _, v in rows][-3:] == [42.0, 43.0, 44.0]
+        assert [sums[contact_midnight(bad + timedelta(days=n))] for n in range(3)] == [
+            42.0,
+            43.0,
+            44.0,
+        ]
         await totals_never_drop(hass)
 
     async def test_a_failing_day_blocks_the_days_after_it(self, hass):

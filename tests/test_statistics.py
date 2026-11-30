@@ -37,6 +37,7 @@ from custom_components.contact_energy.statistics import (
     parse_hourly_points,
 )
 
+from .common import NZ
 from .conftest import HA_FIXTURES
 
 ZERO = {KWH_STATISTIC_ID: 0.0, DOLLAR_STATISTIC_ID: 0.0, OFFPEAK_KWH_STATISTIC_ID: 0.0}
@@ -67,7 +68,10 @@ def sums(stats):
 
 
 def totals(raw, baselines=ZERO):
-    """Running totals (kWh, cost, off-peak kWh) for raw hourly points."""
+    """Running totals (kWh, cost, off-peak kWh) for raw points, one hour apart."""
+    raw = [
+        dict(p, date=f"2026-05-01T{i:02d}:00:00.000+1200") for i, p in enumerate(raw)
+    ]
     kwh, dollars, offpeak = electricity_statistics(parse_hourly_points(raw), baselines)
     return sums(kwh), sums(dollars), sums(offpeak)
 
@@ -142,12 +146,12 @@ class TestElectricityTotals:
         )
         assert dollars == pytest.approx([0.50, 1.50])
 
-    def test_free_hour_has_no_cost_entry(self):
-        """dollarValue: null means genuinely free: no cost to record, but the
+    def test_free_hour_adds_no_cost(self):
+        """dollarValue: null means genuinely free: no cost to add, but the
         kWh still count."""
         kwh, dollars, offpeak = totals([point("3.0", offpeak="3.0", dollars=None)])
         assert kwh == pytest.approx([3.0])
-        assert dollars == []
+        assert dollars == pytest.approx([0.0])
         assert offpeak == pytest.approx([3.0])
 
     def test_offpeak_hour_with_a_price_still_counts_towards_cost(self):
@@ -158,11 +162,11 @@ class TestElectricityTotals:
             pytest.approx([3.0]),
         )
 
-    def test_hours_without_offpeak_have_no_offpeak_entry(self):
+    def test_hours_without_offpeak_add_no_offpeak(self):
         _, _, offpeak = totals(
             [point("1.0", offpeak=None), point("1.0", offpeak="0.00")]
         )
-        assert offpeak == []
+        assert offpeak == pytest.approx([0.0, 0.0])
 
     def test_running_sums_are_cumulative(self):
         kwh, _, _ = totals([point(v, offpeak="0.00") for v in ("1.0", "2.0", "3.0")])
@@ -191,7 +195,83 @@ class TestElectricityTotals:
             point("1", date="2026-05-01T01:00:00.000+1200"),
         ]
         kwh, _, _ = electricity_statistics(parse_hourly_points(raw), ZERO)
-        assert [s["start"].hour for s in kwh] == [0, 1]
+        assert [s["start"] for s in kwh] == [
+            datetime(2026, 5, 1, h, tzinfo=NZ) for h in (0, 1)
+        ]
+
+
+def nz_point(day_hour, value, **kwargs):
+    """A point at a New Zealand time, given as (year, month, day, hour)."""
+    start = datetime(*day_hour, tzinfo=NZ)
+    return point(value, date=start.strftime("%Y-%m-%dT%H:%M:%S.000%z"), **kwargs)
+
+
+def starts(stats):
+    return [s["start"] for s in stats]
+
+
+class TestEveryHour:
+    """Every hour in the range gets a row for all three statistics, so
+    rewriting a range replaces every row recorded in it."""
+
+    def test_hours_between_points_carry_the_totals(self):
+        raw = [
+            nz_point((2026, 5, 1, 0), "1.0", offpeak="1.0", dollars="0.20"),
+            nz_point((2026, 5, 1, 3), "2.0", offpeak="0.00", dollars=None),
+        ]
+        kwh, dollars, offpeak = electricity_statistics(parse_hourly_points(raw), ZERO)
+        hours = [datetime(2026, 5, 1, h, tzinfo=NZ) for h in range(4)]
+        assert starts(kwh) == starts(dollars) == starts(offpeak) == hours
+        assert sums(kwh) == pytest.approx([1.0, 1.0, 1.0, 3.0])
+        assert sums(dollars) == pytest.approx([0.2, 0.2, 0.2, 0.2])
+        assert sums(offpeak) == pytest.approx([1.0, 1.0, 1.0, 1.0])
+
+    def test_starts_at_first_hour_and_ends_at_the_last_point(self):
+        raw = [nz_point((2026, 5, 1, 2), "1.0")]
+        baselines = {
+            KWH_STATISTIC_ID: 10.0,
+            DOLLAR_STATISTIC_ID: 5.0,
+            OFFPEAK_KWH_STATISTIC_ID: 2.0,
+        }
+        kwh, dollars, offpeak = electricity_statistics(
+            parse_hourly_points(raw), baselines, datetime(2026, 5, 1, tzinfo=NZ)
+        )
+        assert starts(kwh) == [datetime(2026, 5, 1, h, tzinfo=NZ) for h in range(3)]
+        assert sums(kwh) == pytest.approx([10.0, 10.0, 11.0])
+        assert sums(dollars) == pytest.approx([5.0, 5.0, 5.1])
+        assert sums(offpeak) == pytest.approx([2.0, 2.0, 2.12])
+
+    def test_a_point_before_first_hour_is_still_written(self):
+        raw = [nz_point((2026, 5, 1, 0), "1.0"), nz_point((2026, 5, 1, 2), "1.0")]
+        kwh, _, _ = electricity_statistics(
+            parse_hourly_points(raw), ZERO, datetime(2026, 5, 1, 1, tzinfo=NZ)
+        )
+        assert starts(kwh) == [datetime(2026, 5, 1, h, tzinfo=NZ) for h in range(3)]
+        assert sums(kwh) == pytest.approx([1.0, 1.0, 2.0])
+
+    def test_points_in_the_same_hour_add_up(self):
+        raw = [nz_point((2026, 5, 1, 0), "1.0"), nz_point((2026, 5, 1, 0), "2.0")]
+        kwh, _, _ = electricity_statistics(parse_hourly_points(raw), ZERO)
+        assert sums(kwh) == pytest.approx([3.0])
+
+    def test_no_points_no_rows(self):
+        assert electricity_statistics([], ZERO) == ([], [], [])
+
+    @pytest.mark.parametrize(
+        ("day", "hours"),
+        [((2026, 9, 27), 23), ((2026, 4, 5), 25)],
+        ids=["daylight saving starts", "daylight saving ends"],
+    )
+    def test_each_hour_once_across_daylight_saving(self, day, hours):
+        """Stepping the wall clock would skip or repeat an hour on these days."""
+        first = datetime(*day, tzinfo=NZ)
+        last = datetime(*day, 23, tzinfo=NZ)
+        raw = [nz_point((*day, 23), "1.0")]
+        kwh, _, _ = electricity_statistics(parse_hourly_points(raw), ZERO, first)
+        utc = [s["start"].astimezone(UTC) for s in kwh]
+        assert len(utc) == len(set(utc)) == hours
+        assert all(b - a == timedelta(hours=1) for a, b in zip(utc, utc[1:]))
+        assert (utc[0], utc[-1]) == (first.astimezone(UTC), last.astimezone(UTC))
 
 
 class TestCurrency:

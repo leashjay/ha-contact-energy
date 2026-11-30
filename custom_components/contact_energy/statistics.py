@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import logging
 from typing import Any
 
@@ -134,24 +134,64 @@ def cumulative(
 
 
 def electricity_statistics(
-    points: list[HourlyPoint], baselines: dict[str, float]
+    points: list[HourlyPoint],
+    baselines: dict[str, float],
+    first_hour: datetime | None = None,
 ) -> tuple[list[StatisticData], list[StatisticData], list[StatisticData]]:
-    """Return the running totals for kWh, cost and off-peak kWh.
+    """Return the running totals for kWh, cost and off-peak kWh, for every hour.
 
-    Every hour counts towards kWh. An hour counts towards cost unless its
-    cost is missing (a free hour), and towards off-peak kWh only if part of
-    it was billed off-peak.
+    There is a row for each statistic for every hour from first_hour (or
+    the earliest point, if that is earlier) to the last point, so rewriting
+    a range replaces every row recorded in it: an hour without usage, cost
+    or off-peak kWh carries the total forward. Every hour's usage counts
+    towards kWh; its cost counts unless missing (a free hour), and only the
+    part billed off-peak counts towards off-peak kWh.
     """
-    kwh = cumulative(((p.start, p.kwh) for p in points), baselines[KWH_STATISTIC_ID])
-    dollars = cumulative(
-        ((p.start, p.dollars) for p in points if p.dollars is not None),
-        baselines[DOLLAR_STATISTIC_ID],
+    if not points:
+        return [], [], []
+    kwh_by_hour: dict[datetime, float] = {}
+    dollars_by_hour: dict[datetime, float] = {}
+    offpeak_by_hour: dict[datetime, float] = {}
+    for p in points:
+        kwh_by_hour[p.start] = kwh_by_hour.get(p.start, 0.0) + p.kwh
+        if p.dollars is not None:
+            dollars_by_hour[p.start] = dollars_by_hour.get(p.start, 0.0) + p.dollars
+        if p.offpeak_kwh > 0:
+            offpeak_by_hour[p.start] = offpeak_by_hour.get(p.start, 0.0) + p.offpeak_kwh
+    first = min(kwh_by_hour) if first_hour is None else min(first_hour, *kwh_by_hour)
+    hours = set(kwh_by_hour) | set(_hours_between(first, max(kwh_by_hour)))
+    timeline = sorted(hours)
+    return (
+        cumulative(
+            ((h, kwh_by_hour.get(h, 0.0)) for h in timeline),
+            baselines[KWH_STATISTIC_ID],
+        ),
+        cumulative(
+            ((h, dollars_by_hour.get(h, 0.0)) for h in timeline),
+            baselines[DOLLAR_STATISTIC_ID],
+        ),
+        cumulative(
+            ((h, offpeak_by_hour.get(h, 0.0)) for h in timeline),
+            baselines[OFFPEAK_KWH_STATISTIC_ID],
+        ),
     )
-    offpeak = cumulative(
-        ((p.start, p.offpeak_kwh) for p in points if p.offpeak_kwh > 0),
-        baselines[OFFPEAK_KWH_STATISTIC_ID],
-    )
-    return kwh, dollars, offpeak
+
+
+def _hours_between(first: datetime, last: datetime) -> list[datetime]:
+    """Return every whole hour from first to last, inclusive, in UTC.
+
+    Stepping in UTC: adding an hour to a time in a zone with daylight
+    saving steps the wall clock, which skips or repeats an hour.
+    """
+    hour = first.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    if hour < first:
+        hour += timedelta(hours=1)
+    end = last.astimezone(UTC)
+    hours = []
+    while hour <= end:
+        hours.append(hour)
+        hour += timedelta(hours=1)
+    return hours
 
 
 @callback
