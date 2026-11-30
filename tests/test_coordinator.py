@@ -309,8 +309,13 @@ class TestRefreshElectricity:
 
     @pytest.mark.parametrize(
         ("middle", "total"),
-        [([], 21.0), ([hour_point(TODAY - timedelta(days=4), 0, "0.00")], 18.0)],
-        ids=["empty answer keeps usage", "zero usage replaces it"],
+        [
+            ([], 21.0),
+            ([dict(hour_point(TODAY - timedelta(days=4), 0, "1"), value=None)], 21.0),
+            ([hour_point(TODAY - timedelta(days=4), 0, "0.00")], 18.0),
+            ([dict(hour_point(TODAY - timedelta(days=4), 0, "1"), value=0)], 18.0),
+        ],
+        ids=["empty answer", "no values", "zero text", "zero number"],
     )
     async def test_a_middle_day_contact_returns_nothing_for(self, hass, middle, total):
         """An empty answer says nothing about the day, so its recorded usage
