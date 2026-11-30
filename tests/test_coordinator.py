@@ -46,6 +46,7 @@ from custom_components.contact_energy.coordinator import (
     usage_days_of,
 )
 from custom_components.contact_energy.history import (
+    contact_today,
     PROGRESS_NOTIFICATION_ID,
     contact_midnight,
 )
@@ -1657,6 +1658,29 @@ class TestSensorData:
         assert coordinator.data.history_days == 30
         assert updates
 
+    async def test_the_bill_is_read_while_usage_fails(self, hass):
+        """A stuck day fails every update until it loads; the bill sensors
+        keep their value meanwhile, so the bill mustn't go stale."""
+        client = FakeClient()
+        client.errors[contact_today() - timedelta(days=1)] = CannotConnect()
+        client.bill = BILL
+        coordinator = make_coordinator(hass, client, usage_days=1)
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert (client.bill_requests, coordinator.data.bill) == (1, BILL)
+
+    async def test_no_bill_request_when_signing_in_fails(self, hass):
+        client = FakeClient()
+        client.errors["sign_in"] = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=1)
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert client.bill_requests == 0
+
     async def test_no_bill_until_one_is_read(self, hass):
         client = FakeClient()
         client.bill = CannotConnect()
@@ -1734,17 +1758,30 @@ class TestSensorData:
             hass,
             KWH_STATISTIC_ID,
             [
-                (contact_midnight(TODAY - timedelta(days=395)), 1.0),
                 (
                     contact_midnight(TODAY - timedelta(days=396)) + timedelta(hours=23),
                     1.0,
                 ),
+                (contact_midnight(TODAY - timedelta(days=395)), 2.0),
             ],
         )
         data = await make_coordinator(
             hass, FakeClient(), usage_days=1
         )._async_update_data()
         assert data.history_days == 1
+
+    async def test_history_stored_counts_only_days_with_usage(self, hass):
+        """Days Contact had nothing for (e.g. before the account started) are
+        written with flat totals; they aren't history."""
+        client = FakeClient()
+        client.hourly = daily(*days_back(2))
+        coordinator = make_coordinator(hass, client, usage_days=7)
+        coordinator.data = await coordinator._async_update_data()
+        await async_wait_recording_done(hass)
+
+        assert coordinator.data.history_days == 2
+        coordinator._written_days.clear()
+        assert await coordinator._async_history_days() == 2
 
     async def test_rate_overrides(self, hass):
         entry = make_entry(hass, options={"peak_rate": "0.31", "offpeak_rate": 0})

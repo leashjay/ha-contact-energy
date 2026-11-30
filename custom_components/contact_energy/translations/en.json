@@ -114,7 +114,7 @@
     "services": {
         "rebuild_history": {
             "name": "Rebuild history",
-            "description": "Fetches your electricity usage again and rewrites every hour of it, fixing negative bars and gaps left by older versions. Choose enough days to reach the oldest problem: count the days back from today to the first bad day (up to 365). Runs in the background and makes one request to Contact Energy per day; a notification says when it's done. If any day can't be fetched, nothing is changed.",
+            "description": "Fetches your electricity usage again and rewrites every hour of it, fixing negative bars and gaps left by older versions. Choose enough days to reach the oldest problem: count the days back from today to the first bad day (up to 365). Runs in the background and asks Contact Energy for up to 31 days per request; a notification says when it's done. If any day can't be fetched, nothing is changed.",
             "fields": {
                 "days": {
                     "name": "Days",

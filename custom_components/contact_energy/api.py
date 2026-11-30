@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import logging
@@ -16,6 +16,19 @@ from urllib.parse import quote, urlencode
 import requests
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def has_usage_data(raw: Iterable[Any]) -> bool:
+    """Return whether a day's answer has any hour with a value, even zero.
+
+    An empty answer, or one whose hours have no value at all, says nothing
+    about the day; hours with a value of 0 say it had no usage.
+    """
+    return any(
+        isinstance(point, dict) and point.get("value") not in (None, "")
+        for point in raw
+    )
+
 
 URL_BASE = "https://api.contact-digital-prod.net"
 
@@ -149,9 +162,14 @@ class ContactEnergyClient:
         self._api_key = API_KEYS[0]
         self._lock = threading.Lock()
         # Whether to ask for date ranges. Some clients have found Contact
-        # answers a range with only its first day; once that is seen, or a
-        # range request fails, this client asks for one day per request.
+        # answers a range with only its first day; once that is seen, this
+        # client asks for one day per request.
         self._use_ranges = True
+        # Whether a range request failed in this run (since forget_range):
+        # the rest of the run then asks for one day per request, so a
+        # failing range isn't retried for every day, and the next run tries
+        # ranges again, as a failure may be passing.
+        self._range_failed = False
         self._range: _RangeFetch | None = None
         self._range_lock = threading.Lock()
 
@@ -195,8 +213,8 @@ class ContactEnergyClient:
         then has points, Contact didn't honour the range, and from then on
         this client requests one day at a time. Days not yet published (the
         API runs about two days late) are empty either way, so they don't
-        count against the range. A range request that fails also switches
-        the client to one day at a time.
+        count against the range. A range request that fails switches the
+        rest of the run (until forget_range) to one day at a time.
         """
         with self._range_lock:
             current = self._range
@@ -211,15 +229,21 @@ class ContactEnergyClient:
                     return current.days.pop(day)
                 return self._fetch_uncovered_day(day)
             self._range = None
-            if through is None or through <= day or not self._use_ranges:
+            if (
+                through is None
+                or through <= day
+                or not self._use_ranges
+                or self._range_failed
+            ):
                 return self._fetch_day(day)
             last = min(through, day + timedelta(days=RANGE_DAYS - 1))
             session = self.ensure_signed_in()
             raw = self._request_range(session, day, last)
             if raw is None:
                 # The day is then requested on its own, with the usual retry
-                # and handling of a failing day, and so is every later one.
-                self._use_ranges = False
+                # and handling of a failing day, and so is every later one
+                # in this run.
+                self._range_failed = True
                 time.sleep(REQUEST_SPACING_SECONDS)
                 return self._fetch_day(day)
             self._range = _RangeFetch(
@@ -273,9 +297,14 @@ class ContactEnergyClient:
         return parse_bill(data)
 
     def forget_range(self) -> None:
-        """Drop the days kept from a range request, so the next call fetches afresh."""
+        """Drop the days kept from a range request, so the next call fetches afresh.
+
+        Called at the start of each run, which also tries ranges again after
+        a failed range request.
+        """
         with self._range_lock:
             self._range = None
+            self._range_failed = False
 
     def _request_range(
         self, session: Session, first: date, last: date
@@ -329,7 +358,7 @@ class ContactEnergyClient:
     def _fetch_uncovered_day(self, day: date) -> list[dict[str, Any]]:
         """Fetch a day a range request didn't cover, noting if it has points after all."""
         raw = self._fetch_day(day)
-        if raw and self._use_ranges:
+        if has_usage_data(raw) and self._use_ranges:
             _LOGGER.info(
                 "Contact Energy left out days with usage when asked for a date "
                 "range; fetching one day per request from now on"

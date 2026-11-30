@@ -911,6 +911,8 @@ class RangeContact:
         self.honoured = honoured
         self.published = set(published)
         self.fail: dict[tuple[str, str], int] = {}
+        # Days answered on their own with hours that have no value yet.
+        self.placeholders: set[date] = set()
         self.usage = contact.mock.post(usage_url(2), json=self._answer)
 
     def _answer(self, request, context):
@@ -922,6 +924,8 @@ class RangeContact:
         if not self.honoured:
             last = first
         days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        if first == last and first in self.placeholders:
+            return [point_on(first, h, value=None) for h in (0, 1)]
         return [point_on(d, h) for d in days if d in self.published for h in (0, 1)]
 
     def requests(self):
@@ -983,6 +987,19 @@ class TestRangeFetching:
         walk(client, later)
         assert api.requests()[7:] == [(d, d) for d in later]
 
+    def test_unpublished_days_with_valueless_hours_keep_ranges(self, client, contact):
+        """A day the range left out that comes back on its own with hours but
+        no values has no usage yet either: not a dishonoured range."""
+        days = week()
+        api = RangeContact(contact, published=days[:5])
+        api.placeholders = {days[5], days[6]}
+
+        walk(client, days)
+
+        assert client._use_ranges
+        walk(client, week(days[1]))
+        assert api.requests()[3] == (days[1], days[1] + timedelta(days=6))
+
     def test_a_missing_day_in_the_middle(self, client, contact):
         """A day with no points before days that have them is fetched on its
         own; if it is empty on its own too, ranges stay in use."""
@@ -1027,12 +1044,27 @@ class TestRangeFetching:
         assert ranged.call_count == 1
         assert api.requests() == [(d, d) for d in days]
         assert contact.sign_ins() == 1
-        assert not client._use_ranges
+        assert client._use_ranges
         assert not [r for r in caplog.records if r.levelname in ("ERROR", "WARNING")]
 
         walk(client, week(days[1]))
         assert ranged.call_count == 1
         assert len(api.requests()) == 14
+
+    def test_the_next_run_tries_a_range_again_after_one_failed(self, client, contact):
+        """A failing range may be passing (a timeout, a 5xx): it costs one
+        run day-by-day requests, not every run until Home Assistant restarts."""
+        days = week()
+        api = RangeContact(contact, published=days)
+        api.fail[(str(days[0]), str(days[-1]))] = 502
+        walk(client, days)
+
+        api.fail.clear()
+        client.forget_range()
+        walk(client, days)
+
+        assert api.requests()[-1] == (days[0], days[-1])
+        assert len(api.requests()) == 1 + 7 + 1
 
     def test_days_still_fail_one_by_one_after_a_failed_range(self, client, contact):
         days = week()

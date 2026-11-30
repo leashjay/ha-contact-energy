@@ -133,18 +133,6 @@ def cumulative(
     return stats
 
 
-def has_usage_data(raw: Iterable[Any]) -> bool:
-    """Return whether a day's answer has any hour with a value, even zero.
-
-    An empty answer, or one whose hours have no value at all, says nothing
-    about the day; hours with a value of 0 say it had no usage.
-    """
-    return any(
-        isinstance(point, dict) and point.get("value") not in (None, "")
-        for point in raw
-    )
-
-
 def electricity_statistics(
     points: list[HourlyPoint],
     baselines: dict[str, float],
@@ -445,14 +433,18 @@ async def async_recorded_between(
     return any(r.get("sum") is not None for r in rows.get(statistic_id, []))
 
 
-async def async_recorded_days(
+async def async_days_with_usage(
     hass: HomeAssistant,
     statistic_id: str,
     start: datetime,
     end: datetime,
     time_zone: tzinfo,
 ) -> set[date]:
-    """Return the days (in time_zone) with any hour recorded from start to end."""
+    """Return the days (in time_zone) with any usage recorded from start to end.
+
+    Hours without usage don't count: days Contact had nothing for are
+    written with flat totals, including days before an account started.
+    """
     rows = await get_recorder_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
@@ -461,10 +453,10 @@ async def async_recorded_days(
         {statistic_id},
         "hour",
         None,
-        {"sum"},
+        {"change"},
     )
     return {
         dt_util.utc_from_timestamp(r["start"]).astimezone(time_zone).date()
         for r in rows.get(statistic_id, [])
-        if r.get("sum") is not None
+        if (r.get("change") or 0) > 0
     }

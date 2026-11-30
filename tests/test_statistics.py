@@ -22,6 +22,7 @@ from custom_components.contact_energy.const import (
     MAX_USAGE_DAYS,
     OFFPEAK_KWH_STATISTIC_ID,
 )
+from custom_components.contact_energy.api import has_usage_data
 from custom_components.contact_energy.statistics import (
     BASELINE_LOOKBACK,
     LONG_LOOKBACK,
@@ -35,7 +36,6 @@ from custom_components.contact_energy.statistics import (
     cumulative,
     currency_of,
     electricity_statistics,
-    has_usage_data,
     kept_change_caps,
     kept_changes,
     parse_gas_points,

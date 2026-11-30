@@ -17,6 +17,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import (
+    has_usage_data,
     BillDetails,
     CannotConnect,
     ContactEnergyClient,
@@ -53,12 +54,11 @@ from .statistics import (
     async_last_recorded_before,
     async_publish,
     async_recorded_between,
-    async_recorded_days,
+    async_days_with_usage,
     async_recorded_rows,
     cumulative,
     currency_of,
     electricity_statistics,
-    has_usage_data,
     kept_change_caps,
     kept_changes,
     offpeak_hours_of,
@@ -183,8 +183,10 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         """Refresh the last few days of electricity, then gas, then the bill."""
         async with self._write_lock:
             self._written_days = set()
+            signed_in = False
             try:
                 await self.hass.async_add_executor_job(self.client.ensure_signed_in)
+                signed_in = True
                 await self._async_refresh_electricity(
                     *await self._async_days_to_refresh()
                 )
@@ -200,10 +202,12 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                     "Contact Energy refused the email address or password"
                 ) from err
             except CannotConnect as err:
+                await self._async_keep_bill_current(signed_in)
                 raise UpdateFailed(
                     "Contact Energy couldn't be reached or gave an unusable answer"
                 ) from err
             except NoAccount as err:
+                await self._async_keep_bill_current(signed_in)
                 raise UpdateFailed(
                     "No Contact Energy account with a contract was found"
                 ) from err
@@ -469,6 +473,17 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         if recent := [p for p in points if p.start >= recent_start]:
             self._offpeak_hours = offpeak_hours_of(recent, CONTACT_TIME_ZONE)
 
+    async def _async_keep_bill_current(self, signed_in: bool) -> None:
+        """Read the bill even though the usage update failed.
+
+        A day Contact can't supply fails the update until it loads, which
+        can take days; the bill sensors keep their value meanwhile, so the
+        bill is still read on its usual schedule rather than going stale.
+        Not after a failed sign-in, as the bill request would fail too.
+        """
+        if signed_in:
+            self.data = replace(self.data, bill=await self._async_fetch_bill_or_keep())
+
     async def _async_fetch_bill_or_keep(self) -> BillDetails | None:
         """Return the current bill details, or the last ones if they can't be fetched.
 
@@ -513,7 +528,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         """Return how many days have hourly electricity recorded in the window."""
         today = contact_today()
         start = contact_midnight(today - timedelta(days=HISTORY_WINDOW_DAYS))
-        recorded = await async_recorded_days(
+        recorded = await async_days_with_usage(
             self.hass,
             KWH_STATISTIC_ID,
             start,
