@@ -328,6 +328,9 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
         failure: ContactEnergyError | None = None
         failed_day: date | None = None
         history_starts_here: bool | None = None
+        last_day = first_day + timedelta(days=days - 1)
+        # Days kept from an earlier run's range request may be out of date.
+        await self.hass.async_add_executor_job(self.client.forget_range)
         for i in range(days):
             day = first_day + timedelta(days=i)
             if i > 0:
@@ -342,7 +345,7 @@ class ContactEnergyCoordinator(DataUpdateCoordinator[None]):
                 )
             try:
                 day_raw = await self.hass.async_add_executor_job(
-                    self.client.fetch_hourly_usage, day
+                    self.client.fetch_hourly_usage, day, last_day
                 )
             except InvalidAuth as err:
                 failure, failed_day = err, day
