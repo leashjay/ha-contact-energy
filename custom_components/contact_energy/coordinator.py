@@ -35,12 +35,8 @@ from .const import (
     OFFPEAK_KWH_STATISTIC_ID,
     UPDATE_INTERVAL,
 )
-from .history import (
-    CONTACT_TIME_ZONE,
-    HistoryMixin,
-    contact_midnight,
-    contact_today,
-)
+from .history import HistoryMixin
+from .nz_time import CONTACT_TIME_ZONE, contact_midnight, contact_today
 from .statistics import (
     HourlyPoint,
     async_baseline_sums,
@@ -143,15 +139,15 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
                     await self._async_refresh_gas_or_warn()
             except InvalidAuth as err:
                 raise ConfigEntryAuthFailed(
-                    "Contact Energy refused the email address or password"
+                    translation_domain=DOMAIN, translation_key="invalid_auth"
                 ) from err
             except CannotConnect as err:
                 raise UpdateFailed(
-                    "Contact Energy couldn't be reached or gave an unusable answer"
+                    translation_domain=DOMAIN, translation_key="cannot_connect"
                 ) from err
             except NoAccount as err:
                 raise ConfigEntryError(
-                    "No Contact Energy account with a contract was found"
+                    translation_domain=DOMAIN, translation_key="no_account"
                 ) from err
 
     async def _async_refresh_electricity(

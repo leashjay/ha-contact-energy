@@ -28,6 +28,18 @@
                 "data_description": {
                     "password": "Your Contact Energy password. It's stored in Home Assistant and only sent to Contact Energy."
                 }
+            },
+            "reconfigure": {
+                "title": "Change your Contact Energy login",
+                "description": "Enter the email address and password you now use for Contact Energy. They must be for the same Contact Energy account; your history is kept.",
+                "data": {
+                    "email": "Email address",
+                    "password": "Password"
+                },
+                "data_description": {
+                    "email": "The email address you sign in to Contact Energy with. It's only sent to Contact Energy.",
+                    "password": "Your Contact Energy password. It's stored in Home Assistant and only sent to Contact Energy."
+                }
             }
         },
         "error": {
@@ -39,7 +51,9 @@
         "abort": {
             "already_configured": "This Contact Energy account is already configured.",
             "single_instance_allowed": "Contact Energy is already set up. Only one Contact Energy login is supported.",
-            "reauth_successful": "Signed in again. Usage updates will continue."
+            "reauth_successful": "Signed in again. Usage updates will continue.",
+            "reconfigure_successful": "Login changed. Usage updates will continue.",
+            "wrong_account": "That login is for a different Contact Energy account. To switch accounts, remove Contact Energy and set it up again."
         }
     },
     "options": {
@@ -60,12 +74,31 @@
             }
         }
     },
+    "entity": {
+        "sensor": {
+            "usage": {
+                "name": "Usage"
+            },
+            "gas_usage": {
+                "name": "Gas Usage"
+            }
+        }
+    },
     "exceptions": {
         "not_loaded": {
             "message": "Contact Energy isn't loaded. Check it's set up and signed in under Settings → Devices & services, then try again"
         },
         "already_running": {
             "message": "Contact Energy is already loading or rebuilding usage history. Wait for it to finish, then try again"
+        },
+        "invalid_auth": {
+            "message": "Contact Energy refused the email address or password"
+        },
+        "cannot_connect": {
+            "message": "Contact Energy couldn't be reached or gave an unusable answer"
+        },
+        "no_account": {
+            "message": "No Contact Energy account with a contract was found on this login"
         }
     },
     "services": {
