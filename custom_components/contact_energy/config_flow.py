@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import date
 import logging
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -44,12 +45,19 @@ _LOGGER = logging.getLogger(__name__)
 
 _USAGE_DAYS_VALIDATOR = vol.All(int, vol.Range(min=1, max=MAX_USAGE_DAYS))
 
+
 # 0 means "don't track gas cost" — Contact Energy's API reports no gas cost
 # data, so this is the only way to get a gas cost statistic at all.
-_GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), vol.Range(min=0))
+def _finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise vol.Invalid("not a number")
+    return value
+
+
+_GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), _finite, vol.Range(min=0))
 # A price change is a price: "no cost" is removing the change instead.
 _GAS_PRICE_CHANGE_VALIDATOR = vol.All(
-    vol.Coerce(float), vol.Range(min=0, min_included=False)
+    vol.Coerce(float), _finite, vol.Range(min=0, min_included=False)
 )
 
 CONF_PRICE = "price"
@@ -246,7 +254,7 @@ class ContactEnergyOptionsFlow(OptionsFlowWithReload):
             {
                 vol.Required(CONF_PRICE): _GAS_PRICE_CHANGE_VALIDATOR,
                 vol.Required(
-                    CONF_FROM, default=contact_today().isoformat()
+                    CONF_FROM, default=contact_today().replace(day=1).isoformat()
                 ): DateSelector(),
             }
         )

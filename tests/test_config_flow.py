@@ -139,6 +139,15 @@ class TestUserStep:
         client_cls.return_value.sign_in.assert_called_once_with()
         setup_entry.assert_awaited_once()
 
+    @pytest.mark.parametrize("price", ["nan", "inf", -0.1])
+    async def test_unusable_gas_price_is_refused(self, hass, client_cls, price):
+        result = await start(hass)
+        with pytest.raises(InvalidData):
+            await hass.config_entries.flow.async_configure(
+                result["flow_id"], {**USER_INPUT, "gas_price_per_kwh": price}
+            )
+        client_cls.assert_not_called()
+
     async def test_no_gas_price_means_no_schedule(self, hass, client_cls, setup_entry):
         result = await start(hass)
         result = await hass.config_entries.flow.async_configure(
@@ -396,14 +405,19 @@ async def add_price(hass, entry, user_input):
 
 
 class TestAddGasPrice:
-    async def test_date_defaults_to_today_in_new_zealand(self, hass, freezer):
+    async def test_date_defaults_to_this_month_in_new_zealand(self, hass, freezer):
         # 11:30 UTC on 30 November is already 1 December in New Zealand.
+        entry = make_entry(hass)
         freezer.move_to("2026-11-30 11:30:00+00:00")
-        result = await open_options(hass, make_entry(hass), "add_gas_price")
+        result = await open_options(hass, entry, "add_gas_price")
+        assert schema_fields(result)["from"][0].default() == "2026-12-01"
+
+        freezer.move_to("2026-11-30 10:30:00+00:00")
+        result = await open_options(hass, entry, "add_gas_price")
 
         fields = schema_fields(result)
         assert isinstance(fields["from"][1], DateSelector)
-        assert fields["from"][0].default() == "2026-12-01"
+        assert fields["from"][0].default() == "2026-11-01"
         assert "price" in fields
 
     async def test_adds_a_change_in_date_order(self, hass):
@@ -439,6 +453,8 @@ class TestAddGasPrice:
             {"price": 0, "from": "2026-07-01"},
             {"price": -0.1, "from": "2026-07-01"},
             {"price": "x", "from": "2026-07-01"},
+            {"price": "nan", "from": "2026-07-01"},
+            {"price": float("inf"), "from": "2026-07-01"},
             {"price": 0.1, "from": "2026-13-01"},
             {"price": 0.1, "from": "yesterday"},
         ],

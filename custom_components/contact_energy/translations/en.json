@@ -53,7 +53,7 @@
             },
             "add_gas_price": {
                 "title": "Add a gas price change",
-                "description": "The price applies to gas used from this date until the next change. A change on the same date as an existing one replaces it. Gas usage arrives monthly, so each month is costed at the price in effect on its first day; the last 24 months are recalculated after you save.\n\nCurrent prices:\n{schedule}",
+                "description": "Contact Energy reports gas as whole months, and each month is costed at the price in effect on its first day. So a price applies from the first month that starts on or after this date: a change dated mid-month takes effect the following month. A change on the same date as an existing one replaces it. The last 24 months are recalculated after you save.\n\nCurrent prices:\n{schedule}",
                 "data": {
                     "price": "Gas price per kWh ($)",
                     "from": "Applies from"
