@@ -53,7 +53,8 @@
             "single_instance_allowed": "Contact Energy is already set up. Only one Contact Energy login is supported.",
             "reauth_successful": "Signed in again. Usage updates will continue.",
             "reconfigure_successful": "Login changed. Usage updates will continue.",
-            "wrong_account": "That login is for a different Contact Energy account. To switch accounts, remove Contact Energy and set it up again."
+            "wrong_account": "That login is for a different Contact Energy account. To switch accounts, remove Contact Energy and set it up again.",
+            "account_unknown": "Contact Energy hasn't signed in since it was updated, so it can't check the new login is for the same account. Sign in again if asked, or wait for it to load, then try again."
         }
     },
     "options": {
@@ -80,7 +81,7 @@
                 "name": "Usage"
             },
             "gas_usage": {
-                "name": "Gas Usage"
+                "name": "Gas usage"
             }
         }
     },

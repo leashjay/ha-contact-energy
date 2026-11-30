@@ -54,7 +54,7 @@ def client() -> Generator[FakeClient]:
         yield client
 
 
-async def set_up(hass: HomeAssistant) -> MockConfigEntry:
+async def set_up(hass: HomeAssistant, *, loads: bool = True) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Contact Energy",
@@ -65,7 +65,7 @@ async def set_up(hass: HomeAssistant) -> MockConfigEntry:
         options={"enable_gas": True, "gas_price_per_kwh": 0.25},
     )
     entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
+    assert await hass.config_entries.async_setup(entry.entry_id) is loads
     await hass.async_block_till_done(wait_background_tasks=True)
     return entry
 
@@ -81,15 +81,17 @@ async def test_settings_and_state_without_the_login(hass, hass_client, client):
 
     assert diagnostics == {
         "entry": {
-            "title": "Contact Energy",
+            "title": "**REDACTED**",
             "unique_id": "**REDACTED**",
             "data": {
                 "email": "**REDACTED**",
                 "password": "**REDACTED**",
                 "usage_days": 5,
+                "account_hash": "**REDACTED**",
             },
             "options": {"enable_gas": True, "gas_price_per_kwh": 0.25},
         },
+        "state": "loaded",
         "coordinator": {
             "usage_days": 5,
             "enable_gas": True,
@@ -101,6 +103,23 @@ async def test_settings_and_state_without_the_login(hass, hass_client, client):
             "last_data_day": yesterday.isoformat(),
             "gas_unavailable": False,
         },
+    }
+    text = json.dumps(diagnostics)
+    for secret in [*SECRETS, entry.data["account_hash"]]:
+        assert secret not in text
+
+
+async def test_settings_only_when_not_loaded(hass, hass_client, client):
+    client.errors["sign_in"] = CannotConnect()
+    entry = await set_up(hass, loads=False)
+
+    diagnostics = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+
+    assert diagnostics["state"] == "setup_retry"
+    assert "coordinator" not in diagnostics
+    assert diagnostics["entry"]["options"] == {
+        "enable_gas": True,
+        "gas_price_per_kwh": 0.25,
     }
     text = json.dumps(diagnostics)
     for secret in SECRETS:

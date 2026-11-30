@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import date, datetime, timedelta
 import logging
 from typing import Any
@@ -21,6 +22,7 @@ from .api import (
     NoAccount,
 )
 from .const import (
+    CONF_ACCOUNT_HASH,
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
     CONF_USAGE_DAYS,
@@ -68,6 +70,11 @@ MAX_FAILURES_BEFORE_STOPPING = 3
 
 _ELECTRICITY_IDS = {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID, OFFPEAK_KWH_STATISTIC_ID}
 _GAS_IDS = {GAS_KWH_STATISTIC_ID, GAS_DOLLAR_STATISTIC_ID}
+
+
+def account_hash(entry_id: str, account_id: str) -> str:
+    """Return the hash of the Contact account ID stored in the entry's data."""
+    return hashlib.sha256(f"{entry_id}:{account_id}".encode()).hexdigest()
 
 
 def _option(entry: ConfigEntry, key: str, default: Any) -> Any:
@@ -131,7 +138,10 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
         """Refresh the last few days of electricity, then gas."""
         async with self._write_lock:
             try:
-                await self.hass.async_add_executor_job(self.client.ensure_signed_in)
+                session = await self.hass.async_add_executor_job(
+                    self.client.ensure_signed_in
+                )
+                self._store_account_hash(session.account_id)
                 await self._async_refresh_electricity(
                     *await self._async_days_to_refresh()
                 )
@@ -149,6 +159,18 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[None]):
                 raise ConfigEntryError(
                     translation_domain=DOMAIN, translation_key="no_account"
                 ) from err
+
+    def _store_account_hash(self, account_id: str) -> None:
+        """Save which Contact account the entry signs in to, if not saved yet."""
+        entry = self.config_entry
+        if CONF_ACCOUNT_HASH not in entry.data:
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data={
+                    **entry.data,
+                    CONF_ACCOUNT_HASH: account_hash(entry.entry_id, account_id),
+                },
+            )
 
     async def _async_refresh_electricity(
         self,

@@ -64,11 +64,7 @@ rules:
       with the entry; no devices are added later.
   entity-category: done
   entity-device-class: done
-  entity-disabled-by-default:
-    status: exempt
-    comment: >-
-      The only entities are hidden placeholders (usage goes to long-term
-      statistics), and updates continue with them disabled.
+  entity-disabled-by-default: done
   entity-translations: done
   exception-translations: done
   icon-translations: done

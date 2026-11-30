@@ -14,18 +14,17 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_UNIQUE_ID
 from homeassistant.core import HomeAssistant
 
+from .const import CONF_ACCOUNT_HASH
 from .coordinator import ContactEnergyConfigEntry
 
-TO_REDACT = {CONF_EMAIL, CONF_PASSWORD, CONF_UNIQUE_ID}
+TO_REDACT = {CONF_ACCOUNT_HASH, CONF_EMAIL, CONF_PASSWORD, CONF_UNIQUE_ID, "title"}
 
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ContactEnergyConfigEntry
 ) -> dict[str, Any]:
-    """Return the entry's settings and the coordinator's state."""
-    coordinator = entry.runtime_data
-    last_exception = coordinator.last_exception
-    return {
+    """Return the entry's settings and, if it's loaded, the coordinator's state."""
+    redacted = {
         "entry": async_redact_data(
             {
                 "title": entry.title,
@@ -35,6 +34,14 @@ async def async_get_config_entry_diagnostics(
             },
             TO_REDACT,
         ),
+        "state": entry.state.value,
+    }
+    coordinator = getattr(entry, "runtime_data", None)
+    if coordinator is None:
+        return redacted
+    last_exception = coordinator.last_exception
+    return {
+        **redacted,
         "coordinator": {
             "usage_days": coordinator.usage_days,
             "enable_gas": coordinator.enable_gas,

@@ -24,6 +24,7 @@ from homeassistant.helpers.selector import (
 
 from .api import CannotConnect, ContactEnergyClient, InvalidAuth, NoAccount, Session
 from .const import (
+    CONF_ACCOUNT_HASH,
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
     CONF_USAGE_DAYS,
@@ -32,6 +33,7 @@ from .const import (
     MAX_USAGE_DAYS,
     TITLE,
 )
+from .coordinator import account_hash
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -152,24 +154,44 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Change the email address and password, for the same Contact account."""
+        """Change the email address and password, for the same Contact account.
+
+        The new login's account is compared with the hash saved after the
+        last successful update, or else with the loaded entry's sign-in.
+        """
         entry = self._get_reconfigure_entry()
+        stored_hash = entry.data.get(CONF_ACCOUNT_HASH)
+        loaded_account = _loaded_account_id(entry)
+        if stored_hash is None and loaded_account is None:
+            return self.async_abort(reason="account_unknown")
         errors: dict[str, str] = {}
         if user_input is not None:
             email = user_input[CONF_EMAIL]
+            unique_id = email.lower()
+            if any(
+                other.unique_id == unique_id
+                for other in self._async_current_entries(include_ignore=False)
+                if other.entry_id != entry.entry_id
+            ):
+                return self.async_abort(reason="already_configured")
             errors, session = await _async_sign_in(
                 self, email, user_input[CONF_PASSWORD]
             )
             if session is not None:
-                loaded_account = _loaded_account_id(entry)
-                if loaded_account is not None and loaded_account != session.account_id:
+                new_hash = account_hash(entry.entry_id, session.account_id)
+                if (
+                    new_hash != stored_hash
+                    if stored_hash is not None
+                    else session.account_id != loaded_account
+                ):
                     return self.async_abort(reason="wrong_account")
                 return self.async_update_reload_and_abort(
                     entry,
-                    unique_id=email.lower(),
+                    unique_id=unique_id,
                     data_updates={
                         CONF_EMAIL: email,
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        CONF_ACCOUNT_HASH: new_hash,
                     },
                 )
 

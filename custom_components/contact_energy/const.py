@@ -5,6 +5,7 @@ from datetime import timedelta
 DOMAIN = "contact_energy"
 TITLE = "Contact Energy"
 CONF_USAGE_DAYS = "usage_days"
+CONF_ACCOUNT_HASH = "account_hash"
 CONF_ENABLE_GAS = "enable_gas"
 CONF_GAS_PRICE_PER_KWH = "gas_price_per_kwh"
 DEFAULT_USAGE_DAYS = 90

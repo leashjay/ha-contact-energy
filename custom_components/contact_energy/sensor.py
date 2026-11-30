@@ -56,7 +56,7 @@ def _device(coordinator: ContactEnergyCoordinator) -> DeviceInfo:
 class ContactEnergyUsageSensor(
     CoordinatorEntity[ContactEnergyCoordinator], SensorEntity
 ):
-    """A hidden diagnostic placeholder entity for electricity or gas usage.
+    """A hidden, disabled diagnostic placeholder for electricity or gas usage.
 
     Its state is always 0. It has no state class, so it records no state
     statistics and isn't offered as an Energy dashboard source: the usage
@@ -69,6 +69,7 @@ class ContactEnergyUsageSensor(
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_visible_default = False
+    _attr_entity_registry_enabled_default = False
 
     def __init__(
         self,
