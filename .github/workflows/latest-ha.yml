@@ -1,0 +1,32 @@
+name: Latest Home Assistant
+
+# CI pins the test harness (and so Home Assistant) in requirements-test.txt,
+# so a change in a newer Home Assistant only shows up when Dependabot bumps
+# the pin. This runs the tests against the newest harness every week, so a
+# deprecation or breaking change is seen before users update.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 1 * * 1" # Mondays
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (latest Home Assistant)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - run: pip install --upgrade pytest-homeassistant-custom-component
+      - name: Show the Home Assistant version tested
+        run: pip show homeassistant | grep -i '^version'
+      # Deprecation warnings are shown in the summary, so they can be fixed
+      # before they become errors.
+      - run: pytest tests/ --tb=short -W default::DeprecationWarning
