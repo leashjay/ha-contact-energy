@@ -65,6 +65,17 @@ class ContactEnergyUsageSensor(
     ) -> None:
         """Initialise the sensor for one fuel ("electricity" or "gas")."""
         super().__init__(coordinator)
+        self._fuel = fuel
         self._attr_unique_id = f"{coordinator.config_entry.entry_id}_{fuel}"
         self._attr_name = name
         self._attr_icon = icon
+
+    @property
+    def available(self) -> bool:
+        """Return False while the last update, or for gas the last gas refresh, failed.
+
+        A gas failure doesn't fail the update, so electricity carries on.
+        """
+        if self._fuel == "gas" and self.coordinator.gas_unavailable:
+            return False
+        return super().available

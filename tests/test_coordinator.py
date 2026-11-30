@@ -1,6 +1,7 @@
 """Tests for the coordinator: refresh, gas, backfill and error mapping."""
 
 import asyncio
+import logging
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 import time
@@ -10,7 +11,7 @@ import pytest
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -471,12 +472,22 @@ class TestErrors:
                 hass, client, usage_days=1, enable_gas=True
             )._async_update_data()
 
-    @pytest.mark.parametrize("error", [CannotConnect(), NoAccount()])
     @pytest.mark.parametrize("where", ["sign_in", TODAY - timedelta(days=1)])
-    async def test_other_failures_are_update_failed(self, hass, error, where):
+    async def test_connection_failures_are_update_failed(self, hass, where):
         client = FakeClient(gas=True)
-        client.errors[where] = error
+        client.errors[where] = CannotConnect()
         with pytest.raises(UpdateFailed):
+            await make_coordinator(
+                hass, client, usage_days=1, enable_gas=True
+            )._async_update_data()
+
+    @pytest.mark.parametrize("where", ["sign_in", TODAY - timedelta(days=1)])
+    async def test_no_account_is_a_config_entry_error(self, hass, where):
+        """Contact answered and the login has no usable account: retrying
+        won't change that, so setup stops instead of retrying for ever."""
+        client = FakeClient(gas=True)
+        client.errors[where] = NoAccount()
+        with pytest.raises(ConfigEntryError):
             await make_coordinator(
                 hass, client, usage_days=1, enable_gas=True
             )._async_update_data()
@@ -496,7 +507,32 @@ class TestErrors:
         assert [v for _, v in await recorded(hass, KWH_STATISTIC_ID)] == (
             pytest.approx([1.5])
         )
-        assert "Couldn't fetch gas usage" in caplog.text
+        assert "Gas usage is unavailable" in caplog.text
+
+    async def test_gas_failure_is_logged_once_and_recovery_once(self, hass, caplog):
+        """Silver's log-when-unavailable: once when gas becomes unavailable,
+        once when it's back, not at every update in between."""
+        client = FakeClient(gas=True)
+        client.errors["gas"] = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=1, enable_gas=True)
+
+        def logged(level):
+            return [
+                r.getMessage()
+                for r in caplog.records
+                if r.levelno == level and "Gas usage" in r.getMessage()
+            ]
+
+        for _ in range(3):
+            await coordinator._async_update_data()
+        del client.errors["gas"]
+        for _ in range(2):
+            await coordinator._async_update_data()
+
+        assert logged(logging.WARNING) == [
+            "Gas usage is unavailable; it will be tried again at each update"
+        ]
+        assert logged(logging.INFO) == ["Gas usage is available again"]
 
     async def test_auth_failure_starts_reauth_from_a_scheduled_refresh(self, hass):
         client = FakeClient()

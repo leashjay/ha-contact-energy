@@ -3,6 +3,7 @@
 from dataclasses import fields, is_dataclass, replace
 from datetime import date
 import threading
+import logging
 import time
 
 import pytest
@@ -15,6 +16,7 @@ from custom_components.contact_energy.api import (
     URL_BASE,
     CannotConnect,
     ContactEnergyClient,
+    ContactEnergyError,
     InvalidAuth,
     NoAccount,
     Session,
@@ -439,6 +441,37 @@ class TestFetchHourlyUsage:
         contact.mock.post(usage_url(2), **kwargs)
         with pytest.raises(CannotConnect):
             client.fetch_hourly_usage(date(2026, 5, 1))
+
+    @pytest.mark.parametrize(
+        ("url", "kwargs"),
+        [
+            (LOGIN, {"status_code": 500}),
+            (LOGIN, {"status_code": 401}),
+            (REFRESH, {"exc": requests.ConnectionError}),
+            (CUSTOMER, {"text": "not json"}),
+            ("usage", {"status_code": 502}),
+            ("usage", {"exc": requests.Timeout}),
+        ],
+    )
+    def test_failures_are_only_debug_logs(self, client, contact, caplog, url, kwargs):
+        """Silver's log-when-unavailable: the coordinator logs once when
+        Contact becomes unavailable and once when it's back, so a failed
+        request mustn't log at every update as well."""
+        if url == "usage":
+            client.sign_in()
+            contact.mock.post(usage_url(2), **kwargs)
+        else:
+            method = "GET" if url == CUSTOMER else "POST"
+            contact.mock.register_uri(method, url, **kwargs)
+        caplog.clear()
+
+        with pytest.raises(ContactEnergyError):
+            if url == "usage":
+                client.fetch_hourly_usage(date(2026, 5, 1))
+            else:
+                client.sign_in()
+
+        assert [r for r in caplog.records if r.levelno > logging.DEBUG] == []
 
     def test_network_error_text_is_not_logged(self, client, contact, caplog):
         contact.mock.post(usage_url(2), exc=requests.ConnectionError("https://secret"))

@@ -179,7 +179,7 @@ class ContactEnergyClient:
                 )
             except requests.RequestException as err:
                 # Only the exception type is logged: its text can include the URL.
-                _LOGGER.error("Failed to sign in: %s", type(err).__name__)
+                _LOGGER.debug("Failed to sign in: %s", type(err).__name__)
                 raise CannotConnect from None
             if response.status_code != requests.codes.forbidden:
                 # The gateway accepted this key; keep using it.
@@ -189,20 +189,20 @@ class ContactEnergyClient:
         # Contact answers a wrong email or password with 401. Anything else
         # (400, 403 from its gateway, 429, 5xx) says nothing about the password.
         if response.status_code == requests.codes.unauthorized:
-            _LOGGER.error("Contact Energy refused the email address or password")
+            _LOGGER.debug("Contact Energy refused the email address or password")
             self._credentials_refused = True
             self._session = None
             raise InvalidAuth
         if response.status_code != requests.codes.ok:
-            _LOGGER.error("Failed to sign in: HTTP %s", response.status_code)
+            _LOGGER.debug("Failed to sign in: HTTP %s", response.status_code)
             raise CannotConnect
         try:
             token = response.json()["token"]
         except ValueError, KeyError, TypeError:
-            _LOGGER.error("Failed to sign in: unexpected response")
+            _LOGGER.debug("Failed to sign in: unexpected response")
             raise CannotConnect from None
         if not isinstance(token, str) or not token:
-            _LOGGER.error("Failed to sign in: unexpected response")
+            _LOGGER.debug("Failed to sign in: unexpected response")
             raise CannotConnect
         return token
 
@@ -215,18 +215,18 @@ class ContactEnergyClient:
                 timeout=_TIMEOUT,
             )
         except requests.RequestException as err:
-            _LOGGER.error("Failed to open a session: %s", type(err).__name__)
+            _LOGGER.debug("Failed to open a session: %s", type(err).__name__)
             raise CannotConnect from None
         if response.status_code != requests.codes.ok:
-            _LOGGER.error("Failed to open a session: HTTP %s", response.status_code)
+            _LOGGER.debug("Failed to open a session: HTTP %s", response.status_code)
             raise CannotConnect
         try:
             session_id = response.json()["session"]
         except ValueError, KeyError, TypeError:
-            _LOGGER.error("Failed to open a session: unexpected response")
+            _LOGGER.debug("Failed to open a session: unexpected response")
             raise CannotConnect from None
         if not isinstance(session_id, str) or not session_id:
-            _LOGGER.error("Failed to open a session: unexpected response")
+            _LOGGER.debug("Failed to open a session: unexpected response")
             raise CannotConnect
         return session_id
 
@@ -239,17 +239,17 @@ class ContactEnergyClient:
                 timeout=_TIMEOUT,
             )
         except requests.RequestException as err:
-            _LOGGER.error("Failed to fetch customer accounts: %s", type(err).__name__)
+            _LOGGER.debug("Failed to fetch customer accounts: %s", type(err).__name__)
             raise CannotConnect from None
         if response.status_code != requests.codes.ok:
-            _LOGGER.error(
+            _LOGGER.debug(
                 "Failed to fetch customer accounts: HTTP %s", response.status_code
             )
             raise CannotConnect
         try:
             data = response.json()
         except ValueError:
-            _LOGGER.error("Failed to fetch customer accounts: unexpected response")
+            _LOGGER.debug("Failed to fetch customer accounts: unexpected response")
             raise CannotConnect from None
         try:
             account = data["accounts"][0]
@@ -257,10 +257,10 @@ class ContactEnergyClient:
             contracts = account["contracts"]
             first = contracts[0]["contractId"]
         except KeyError, IndexError, TypeError:
-            _LOGGER.error("Customer has no usable account or contract")
+            _LOGGER.debug("Customer has no usable account or contract")
             raise NoAccount from None
         if account_id in (None, "") or first in (None, ""):
-            _LOGGER.error("Customer has no usable account or contract")
+            _LOGGER.debug("Customer has no usable account or contract")
             raise NoAccount
         ids = [
             str(c["contractId"])
@@ -333,7 +333,7 @@ class ContactEnergyClient:
                 session, contract_of(session), interval, date_from, date_to
             )
         if response.status_code != requests.codes.ok:
-            _LOGGER.error(
+            _LOGGER.debug(
                 "Failed to fetch %s usage for %s to %s: HTTP %s",
                 interval,
                 date_from,
@@ -346,7 +346,7 @@ class ContactEnergyClient:
         except ValueError:
             data = None
         if not isinstance(data, list):
-            _LOGGER.error(
+            _LOGGER.debug(
                 "Failed to fetch %s usage for %s to %s: unexpected response",
                 interval,
                 date_from,
@@ -385,7 +385,7 @@ class ContactEnergyClient:
                 date_to,
             )
         except requests.RequestException as err:
-            _LOGGER.error(
+            _LOGGER.debug(
                 "Failed to fetch %s usage for %s to %s: %s",
                 interval,
                 date_from,
