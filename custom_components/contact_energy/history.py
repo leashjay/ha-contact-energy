@@ -369,7 +369,7 @@ class HistoryMixin:
         if days > MAX_GAP_DAYS_PER_REFRESH:
             days = MAX_GAP_DAYS_PER_REFRESH
             self._gap_remaining = True
-        _LOGGER.info(
+        _LOGGER.debug(
             "Usage since %s is missing; fetching %d days of it", first_day, days
         )
         return first_day, days

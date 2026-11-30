@@ -12,7 +12,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -173,8 +173,12 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         self.data = ContactEnergyData()
         self._write_lock = asyncio.Lock()
         self._init_history()
+        # Whether the last gas refresh failed.
+        self.gas_unavailable = False
         self._offpeak_hours: frozenset[int] = frozenset()
         self._next_bill_fetch: datetime | None = None
+        # Whether the last bill fetch failed.
+        self._bill_unavailable = False
         # Days written since the last update started, which the recorder may
         # not have committed yet when "History stored" is counted.
         self._written_days: set[date] = set()
@@ -208,7 +212,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                 ) from err
             except NoAccount as err:
                 await self._async_keep_bill_current(signed_in)
-                raise UpdateFailed(
+                raise ConfigEntryError(
                     "No Contact Energy account with a contract was found"
                 ) from err
 
@@ -281,7 +285,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                         skipped.append(day)
                         failure = err
                         continue
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "Couldn't fetch usage for %s; it and the days after it will be "
                     "tried again at the next update",
                     day,
@@ -416,9 +420,20 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         try:
             await self._async_refresh_gas()
         except CannotConnect, NoAccount:
-            _LOGGER.warning(
-                "Couldn't fetch gas usage; it will be tried again at the next update"
-            )
+            if self.gas_unavailable:
+                _LOGGER.debug("Gas usage is still unavailable")
+            else:
+                _LOGGER.warning(
+                    "Gas usage is unavailable; it will be tried again at each update"
+                )
+                self.gas_unavailable = True
+                # Unchanged data doesn't notify the entities.
+                self.async_update_listeners()
+        else:
+            if self.gas_unavailable:
+                _LOGGER.info("Gas usage is available again")
+                self.gas_unavailable = False
+                self.async_update_listeners()
 
     async def _async_refresh_gas(self) -> None:
         """Rewrite the last 24 months of gas usage, and its cost if a price is set."""
@@ -497,21 +512,24 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         except NoAccount:
             _LOGGER.debug("No business partner id for this login; skipping the bill")
         except InvalidAuth:
-            _LOGGER.warning(
-                "Couldn't fetch the bill details: Contact Energy refused the "
-                "password; keeping the last ones"
-            )
+            self._bill_failed("Contact Energy refused the password")
             self.config_entry.async_start_reauth(self.hass)
         except Exception as err:  # noqa: BLE001
             # Only the type: the bill's contents never reach the log.
-            _LOGGER.warning(
-                "Couldn't fetch the bill details (%s); keeping the last ones",
-                type(err).__name__,
-            )
+            self._bill_failed(type(err).__name__)
         else:
             self._next_bill_fetch = now + BILL_INTERVAL
+            if self._bill_unavailable:
+                _LOGGER.info("Bill details are available again")
+                self._bill_unavailable = False
             return bill
         return self.data.bill
+
+    def _bill_failed(self, reason: str) -> None:
+        """Log a failed bill fetch: a warning the first time, then debug."""
+        log = _LOGGER.debug if self._bill_unavailable else _LOGGER.warning
+        log("Couldn't fetch the bill details (%s); keeping the last ones", reason)
+        self._bill_unavailable = True
 
     async def _async_update_history_stored(self) -> None:
         """Update "History stored" after the backfill, without a refresh."""
