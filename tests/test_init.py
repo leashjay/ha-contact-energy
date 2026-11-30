@@ -23,7 +23,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.service import async_get_all_descriptions
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.contact_energy import async_migrate_entry
 from custom_components.contact_energy.api import CannotConnect, InvalidAuth, NoAccount
@@ -31,6 +34,7 @@ from custom_components.contact_energy.const import (
     DOMAIN,
     MAX_USAGE_DAYS,
     RECENT_DAYS,
+    UPDATE_INTERVAL,
 )
 from custom_components.contact_energy.coordinator import ContactEnergyCoordinator
 
@@ -110,6 +114,59 @@ class TestSetup:
         # well would trip Home Assistant's check in
         # async_update_reload_and_abort (an error from 2026.12).
         assert entry.update_listeners == []
+
+    async def test_keeps_updating_with_every_entity_disabled(
+        self, hass, client, freezer
+    ):
+        """The coordinator only schedules updates while something listens to
+        it, and the hidden sensors were its only listeners: with both
+        disabled, usage stopped updating."""
+        entry = make_entry(hass, options={"enable_gas": True})
+        registry = er.async_get(hass)
+        for fuel in ("electricity", "gas"):
+            registry.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{entry.entry_id}_{fuel}",
+                config_entry=entry,
+                disabled_by=er.RegistryEntryDisabler.USER,
+            )
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.async_entity_ids("sensor") == []
+        client.days.clear()
+
+        freezer.tick(UPDATE_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert client.days
+
+    async def test_disabling_the_integration_stops_all_updates(
+        self, hass, client, freezer
+    ):
+        """Disabling the integration, not its sensors, is how a user stops it:
+        the entry unloads, the listener goes with it, and Contact isn't
+        contacted again."""
+        entry = make_entry(hass)
+        await setup(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        coordinator = entry.runtime_data
+        sign_ins = client.sign_in_calls
+
+        assert await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        client.days.clear()
+        freezer.tick(UPDATE_INTERVAL * 4)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        assert not coordinator._listeners
+        assert client.days == []
+        assert client.sign_in_calls == sign_ins
 
     async def test_electricity_sensor(self, hass):
         entry = make_entry(hass)
