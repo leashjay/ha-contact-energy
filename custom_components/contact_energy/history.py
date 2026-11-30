@@ -10,19 +10,18 @@ HistoryMixin in, so these share its client, write lock and fetch loop.
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, time, timedelta
+from datetime import date, timedelta
 import logging
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
 from homeassistant.components import persistent_notification
 from homeassistant.components.recorder import get_instance as get_recorder_instance
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.util import dt as dt_util
 
 from .api import CannotConnect, ContactEnergyError, InvalidAuth, NoAccount
 from .const import DOMAIN, KWH_STATISTIC_ID, MAX_USAGE_DAYS, RECENT_DAYS
+from .nz_time import CONTACT_TIME_ZONE, contact_midnight, contact_today
 from .statistics import async_last_recorded_before, async_recorded_between
 
 if TYPE_CHECKING:
@@ -42,10 +41,6 @@ REBUILD_TITLE = "Contact Energy — rebuilding usage history"
 STUCK_DAY_ISSUE_ID = "stuck_day"
 TROUBLESHOOTING_URL = "https://github.com/leashjay/ha-contact-energy#troubleshooting"
 
-# Contact Energy only supplies New Zealand. Its days, and the times on its
-# usage points, are New Zealand time whatever Home Assistant's time zone is.
-CONTACT_TIME_ZONE = ZoneInfo("Pacific/Auckland")
-
 # A refresh normally continues from the hour just before its window. If the
 # newest recorded hour is older than this (e.g. Contact was unreachable for
 # days while Home Assistant ran), the refresh reaches back to fill the gap.
@@ -58,16 +53,6 @@ BACKFILL_CHECK_DAYS = 7
 # Most days a refresh fetches to fill a gap; following refreshes fetch the
 # rest. Keeps one update from making hundreds of requests.
 MAX_GAP_DAYS_PER_REFRESH = 31
-
-
-def contact_today() -> date:
-    """Return today's date in New Zealand."""
-    return dt_util.now(CONTACT_TIME_ZONE).date()
-
-
-def contact_midnight(day: date) -> datetime:
-    """Return the start of a New Zealand day."""
-    return datetime.combine(day, time(), CONTACT_TIME_ZONE)
 
 
 @callback
@@ -123,6 +108,16 @@ class HistoryMixin:
         self._last_data_day: date | None = None
         # Kept hours left out of the last write as implausible jumps.
         self._implausible_hours = 0
+
+    @property
+    def stuck_day(self) -> date | None:
+        """The day the stuck-day repair issue is shown for, if any."""
+        return self._stuck_day
+
+    @property
+    def last_data_day(self) -> date | None:
+        """The last day Contact had usage for in the last fetch run, if known."""
+        return self._last_data_day
 
     async def async_load_history(self) -> None:
         """Run after setup, in the background: load or catch up on history.

@@ -117,10 +117,11 @@ class TestSensors:
             registry.async_get(VISIBLE["history_stored"]).entity_category
             is er.EntityCategory.DIAGNOSTIC
         )
-        # The hidden statistics sensors are unchanged: no device.
+        # The placeholder is on the same device, disabled by default.
         usage = registry.async_get("sensor.contact_energy_usage")
         assert usage.unique_id == f"{entry.entry_id}_electricity"
-        assert usage.device_id is None
+        assert usage.device_id == device.id
+        assert usage.disabled_by is er.RegistryEntryDisabler.INTEGRATION
 
     async def test_values_from_the_bill(self, hass):
         await set_up(hass)
@@ -192,9 +193,6 @@ class TestSensors:
         assert state(hass, "next_bill_date").state == "2026-12-15"
         # Nothing known, or not from the bill: unavailable as usual.
         assert state(hass, "history_stored").state == STATE_UNAVAILABLE
-        assert hass.states.get("sensor.contact_energy_usage").state == (
-            STATE_UNAVAILABLE
-        )
 
     async def test_unavailable_without_a_value_when_updates_fail(self, hass, client):
         client.bill = BillDetails()
@@ -216,7 +214,7 @@ class TestSensors:
                 / "custom_components/contact_energy/icons.json"
             ).read_text()
         )
-        assert set(icons["entity"]["sensor"]) == set(VISIBLE)
+        assert set(icons["entity"]["sensor"]) == set(VISIBLE) | {"usage", "gas_usage"}
 
     async def test_attributes_carry_no_ids(self, hass):
         await set_up(hass)

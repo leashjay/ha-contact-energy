@@ -15,6 +15,8 @@ from urllib.parse import quote, urlencode
 
 import requests
 
+from .nz_time import contact_today
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -540,7 +542,7 @@ class ContactEnergyClient:
         not swap the two. Runs while signing in, so it makes each request
         once and never signs in itself.
         """
-        day = (date.today() - timedelta(days=3)).isoformat()
+        day = (contact_today() - timedelta(days=3)).isoformat()
         serving = []
         for contract_id in contract_ids:
             try:

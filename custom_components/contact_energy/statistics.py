@@ -267,14 +267,13 @@ def kept_changes(
 
 
 def _hours_between(first: datetime, last: datetime) -> list[datetime]:
-    """Return every whole hour from first to last, inclusive, in UTC.
+    """Return every hour from first to last, inclusive, in UTC.
 
-    Stepping in UTC: adding an hour to a time in a zone with daylight
-    saving steps the wall clock, which skips or repeats an hour.
+    first and last are on the hour, like the statistics rows. Stepping in
+    UTC: adding an hour to a time in a zone with daylight saving steps the
+    wall clock, which skips or repeats an hour.
     """
-    hour = first.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-    if hour < first:
-        hour += timedelta(hours=1)
+    hour = first.astimezone(UTC)
     end = last.astimezone(UTC)
     hours = []
     while hour <= end:

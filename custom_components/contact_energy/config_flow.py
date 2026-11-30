@@ -9,6 +9,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
@@ -24,8 +25,9 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api import CannotConnect, ContactEnergyClient, InvalidAuth, NoAccount
+from .api import CannotConnect, ContactEnergyClient, InvalidAuth, NoAccount, Session
 from .const import (
+    CONF_ACCOUNT_HASH,
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
     CONF_OFFPEAK_RATE,
@@ -36,6 +38,7 @@ from .const import (
     MAX_USAGE_DAYS,
     TITLE,
 )
+from .coordinator import account_hash
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -77,24 +80,39 @@ _SETUP_SCHEMA = vol.Schema(
 
 _REAUTH_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR})
 
+_RECONFIGURE_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_EMAIL): _EMAIL_SELECTOR,
+        vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+    }
+)
 
-async def _async_sign_in_errors(
+
+async def _async_sign_in(
     flow: ConfigFlow, email: str, password: str
-) -> dict[str, str]:
-    """Sign in with the credentials; return the form errors, empty on success."""
+) -> tuple[dict[str, str], Session | None]:
+    """Sign in with the credentials; return the form errors and the sign-in."""
     client = ContactEnergyClient(email, password)
     try:
-        await flow.hass.async_add_executor_job(client.sign_in)
+        session = await flow.hass.async_add_executor_job(client.sign_in)
     except InvalidAuth:
-        return {"base": "invalid_auth"}
+        return {"base": "invalid_auth"}, None
     except NoAccount:
-        return {"base": "no_account"}
+        return {"base": "no_account"}, None
     except CannotConnect:
-        return {"base": "cannot_connect"}
+        return {"base": "cannot_connect"}, None
     except Exception:
         _LOGGER.exception("Unexpected error while signing in to Contact Energy")
-        return {"base": "unknown"}
-    return {}
+        return {"base": "unknown"}, None
+    return {}, session
+
+
+def _loaded_account_id(entry: ConfigEntry) -> str | None:
+    """Return the account ID the loaded entry is signed in to, if known."""
+    if entry.state is not ConfigEntryState.LOADED:
+        return None
+    session = entry.runtime_data.client.session
+    return None if session is None else session.account_id
 
 
 class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -112,7 +130,7 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
             # Checked before sending anything to Contact.
             await self.async_set_unique_id(user_input[CONF_EMAIL].lower())
             self._abort_if_unique_id_configured()
-            errors = await _async_sign_in_errors(
+            errors, _ = await _async_sign_in(
                 self, user_input[CONF_EMAIL], user_input[CONF_PASSWORD]
             )
             if not errors:
@@ -137,7 +155,7 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             entry = self._get_reauth_entry()
-            errors = await _async_sign_in_errors(
+            errors, _ = await _async_sign_in(
                 self, entry.data[CONF_EMAIL], user_input[CONF_PASSWORD]
             )
             if not errors:
@@ -147,6 +165,58 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reauth_confirm", data_schema=_REAUTH_SCHEMA, errors=errors
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the email address and password, for the same Contact account.
+
+        The new login's account is compared with the hash saved after the
+        last successful update, or else with the loaded entry's sign-in.
+        """
+        entry = self._get_reconfigure_entry()
+        stored_hash = entry.data.get(CONF_ACCOUNT_HASH)
+        loaded_account = _loaded_account_id(entry)
+        if stored_hash is None and loaded_account is None:
+            return self.async_abort(reason="account_unknown")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            email = user_input[CONF_EMAIL]
+            unique_id = email.lower()
+            if any(
+                other.unique_id == unique_id
+                for other in self._async_current_entries(include_ignore=False)
+                if other.entry_id != entry.entry_id
+            ):
+                return self.async_abort(reason="already_configured")
+            errors, session = await _async_sign_in(
+                self, email, user_input[CONF_PASSWORD]
+            )
+            if session is not None:
+                new_hash = account_hash(entry.entry_id, session.account_id)
+                if (
+                    new_hash != stored_hash
+                    if stored_hash is not None
+                    else session.account_id != loaded_account
+                ):
+                    return self.async_abort(reason="wrong_account")
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=unique_id,
+                    data_updates={
+                        CONF_EMAIL: email,
+                        CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        CONF_ACCOUNT_HASH: new_hash,
+                    },
+                )
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                _RECONFIGURE_SCHEMA, {CONF_EMAIL: entry.data[CONF_EMAIL]}
+            ),
+            errors=errors,
         )
 
     @staticmethod

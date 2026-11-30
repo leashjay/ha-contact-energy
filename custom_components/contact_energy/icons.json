@@ -21,6 +21,12 @@
             },
             "history_stored": {
                 "default": "mdi:history"
+            },
+            "usage": {
+                "default": "mdi:meter-electric"
+            },
+            "gas_usage": {
+                "default": "mdi:meter-gas"
             }
         }
     },

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
+import hashlib
 from datetime import date, datetime, timedelta
 import logging
 import math
@@ -26,6 +27,7 @@ from .api import (
     NoAccount,
 )
 from .const import (
+    CONF_ACCOUNT_HASH,
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
     CONF_OFFPEAK_RATE,
@@ -42,12 +44,8 @@ from .const import (
     OFFPEAK_KWH_STATISTIC_ID,
     UPDATE_INTERVAL,
 )
-from .history import (
-    CONTACT_TIME_ZONE,
-    HistoryMixin,
-    contact_midnight,
-    contact_today,
-)
+from .history import HistoryMixin
+from .nz_time import CONTACT_TIME_ZONE, contact_midnight, contact_today
 from .statistics import (
     HourlyPoint,
     async_baseline_sums,
@@ -105,6 +103,11 @@ HISTORY_WINDOW_DAYS = MAX_USAGE_DAYS + 30
 
 _ELECTRICITY_IDS = {KWH_STATISTIC_ID, DOLLAR_STATISTIC_ID, OFFPEAK_KWH_STATISTIC_ID}
 _GAS_IDS = {GAS_KWH_STATISTIC_ID, GAS_DOLLAR_STATISTIC_ID}
+
+
+def account_hash(entry_id: str, account_id: str) -> str:
+    """Return the hash of the Contact account ID stored in the entry's data."""
+    return hashlib.sha256(f"{entry_id}:{account_id}".encode()).hexdigest()
 
 
 def _option(entry: ConfigEntry, key: str, default: Any) -> Any:
@@ -189,7 +192,10 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
             self._written_days = set()
             signed_in = False
             try:
-                await self.hass.async_add_executor_job(self.client.ensure_signed_in)
+                session = await self.hass.async_add_executor_job(
+                    self.client.ensure_signed_in
+                )
+                self._store_account_hash(session.account_id)
                 signed_in = True
                 await self._async_refresh_electricity(
                     *await self._async_days_to_refresh()
@@ -203,18 +209,30 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                 )
             except InvalidAuth as err:
                 raise ConfigEntryAuthFailed(
-                    "Contact Energy refused the email address or password"
+                    translation_domain=DOMAIN, translation_key="invalid_auth"
                 ) from err
             except CannotConnect as err:
                 await self._async_keep_bill_current(signed_in)
                 raise UpdateFailed(
-                    "Contact Energy couldn't be reached or gave an unusable answer"
+                    translation_domain=DOMAIN, translation_key="cannot_connect"
                 ) from err
             except NoAccount as err:
                 await self._async_keep_bill_current(signed_in)
                 raise ConfigEntryError(
-                    "No Contact Energy account with a contract was found"
+                    translation_domain=DOMAIN, translation_key="no_account"
                 ) from err
+
+    def _store_account_hash(self, account_id: str) -> None:
+        """Save which Contact account the entry signs in to, if not saved yet."""
+        entry = self.config_entry
+        if CONF_ACCOUNT_HASH not in entry.data:
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data={
+                    **entry.data,
+                    CONF_ACCOUNT_HASH: account_hash(entry.entry_id, account_id),
+                },
+            )
 
     async def _async_refresh_electricity(
         self,

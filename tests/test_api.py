@@ -703,6 +703,20 @@ class TestContractDetection:
         assert electricity.last_request.qs["interval"] == ["hourly"]
         assert electricity.last_request.headers["authorization"] == "tok"
 
+    def test_probes_three_days_before_today_in_new_zealand(
+        self, client, contact, freezer
+    ):
+        # Already 11 June in New Zealand, still 10 June in UTC.
+        freezer.move_to("2026-06-10T13:00:00+00:00")
+        contact.mock.get(CUSTOMER, json=accounts(20, 10))
+        electricity = contact.mock.post(usage_url(10), json=serving)
+        contact.mock.post(usage_url(20), status_code=502)
+
+        client.sign_in()
+
+        assert electricity.last_request.qs["from"] == ["2026-06-08"]
+        assert electricity.last_request.qs["to"] == ["2026-06-08"]
+
     def test_all_probes_failing_keeps_listed_order(self, client, contact):
         contact.mock.get(CUSTOMER, json=accounts(20, 10))
         a = contact.mock.post(usage_url(20), status_code=502)
