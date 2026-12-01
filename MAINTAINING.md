@@ -4,7 +4,7 @@ This integration is looked after in occasional maintenance passes, not day to da
 
 ## Between passes
 
-Nothing needs watching. Two things arrive by email and are worth a look when they do:
+Nothing needs watching. Three things arrive by email and are worth a look when they do:
 
 - **Security alerts** (Dependabot security updates, CodeQL, private vulnerability reports). These are the only things that shouldn't wait for the next pass.
 - **A failed Validate run.** It runs every Monday and checks the integration against the latest Home Assistant and HACS rules, so a failure usually means Home Assistant changed something.
@@ -48,8 +48,11 @@ Don't create the release in the GitHub UI or with `gh release create` first: onc
 
 A beta lets people try a change from an open pull request before it's released to everyone. Anyone who turns on beta versions for Contact Energy (**Pre-release** in the Marketplace, **Show beta versions** in HACS) is offered it; everyone else stays on the latest release.
 
+Before tagging, check the branch doesn't change the workflows: a tag runs the release workflow as it is in the tagged commit, with permission to publish releases.
+
 ```bash
 git fetch origin && git switch <pr-branch> && git pull
+git diff --stat origin/main -- .github   # should print nothing; if not, review it first
 git tag v2.3.0b1
 git push origin v2.3.0b1
 ```

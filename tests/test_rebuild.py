@@ -424,14 +424,32 @@ class TestRebuild:
             ),
         )
 
-    async def test_three_leading_failures_stop_with_a_hint(self, hass):
+    async def test_many_leading_failures_find_where_the_account_starts(self, hass):
+        """Asking for more days than the account has does no harm."""
         client = contact_with_usage()
-        client.errors.update({d: CannotConnect() for d in DAYS[:3]})
+        client.errors.update({d: CannotConnect() for d in DAYS[:6]})
+
+        await make_coordinator(hass, client).async_rebuild(10)
+
+        assert_rows(
+            await recorded(hass, KWH_STATISTIC_ID),
+            every_hour(
+                contact_midnight(DAYS[6]),
+                expected_usage(DAYS[6:])[KWH_STATISTIC_ID],
+            ),
+        )
+        await assert_never_drops(hass)
+
+    async def test_every_day_failing_stops_with_a_hint(self, hass):
+        client = contact_with_usage()
+        client.errors.update({d: CannotConnect() for d in DAYS})
 
         with patch.object(history_module, "persistent_notification") as notify:
             await make_coordinator(hass, client).async_rebuild(10)
 
-        assert client.days == DAYS[:3]
+        # Three days in a row, then a binary search over the other seven.
+        assert client.days[:3] == DAYS[:3]
+        assert len(client.days) <= 3 + 3
         assert await all_rows(hass) == {s: [] for s in ELECTRICITY}
         assert notify.async_create.call_args.args[1] == (
             f"Rebuilding stopped: Contact Energy couldn't supply usage for "
