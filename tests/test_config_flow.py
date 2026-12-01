@@ -8,7 +8,7 @@ import pytest
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
-from homeassistant.helpers.selector import TextSelector
+from homeassistant.helpers.selector import DateSelector, SelectSelector, TextSelector
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.contact_energy.api import (
@@ -64,13 +64,12 @@ def make_entry(hass: HomeAssistant, **kwargs) -> MockConfigEntry:
         title="Contact Energy",
         unique_id="user@example.com",
         version=1,
-        minor_version=2,
+        minor_version=3,
         data={
             "email": "User@Example.com",
             "password": "old",
             "usage_days": 10,
             "enable_gas": False,
-            "gas_price_per_kwh": 0.0,
         },
         **kwargs,
     )
@@ -96,7 +95,7 @@ class TestUserStep:
             ContactEnergyConfigFlow.MINOR_VERSION,
         ) == (
             1,
-            2,
+            3,
         )
 
     async def test_shows_the_form(self, hass):
@@ -135,13 +134,34 @@ class TestUserStep:
 
         assert result["type"] is FlowResultType.CREATE_ENTRY
         assert result["title"] == "Contact Energy"
-        assert result["data"] == USER_INPUT
+        expected_data = {
+            k: v for k, v in USER_INPUT.items() if k != "gas_price_per_kwh"
+        }
+        assert result["data"] == expected_data
         entry = result["result"]
         assert entry.unique_id == "user@example.com"
-        assert (entry.version, entry.minor_version) == (1, 2)
+        assert (entry.version, entry.minor_version) == (1, 3)
+        assert entry.options == {"gas_prices": [{"from": "2000-01-01", "price": 0.2}]}
         client_cls.assert_called_once_with("User@Example.com", "secret")
         client_cls.return_value.sign_in.assert_called_once_with()
         setup_entry.assert_awaited_once()
+
+    @pytest.mark.parametrize("price", ["nan", "inf", -0.1])
+    async def test_unusable_gas_price_is_refused(self, hass, client_cls, price):
+        result = await start(hass)
+        with pytest.raises(InvalidData):
+            await hass.config_entries.flow.async_configure(
+                result["flow_id"], {**USER_INPUT, "gas_price_per_kwh": price}
+            )
+        client_cls.assert_not_called()
+
+    async def test_no_gas_price_means_no_schedule(self, hass, client_cls, setup_entry):
+        result = await start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {**USER_INPUT, "gas_price_per_kwh": 0}
+        )
+        assert result["result"].options == {"gas_prices": []}
+        assert "gas_price_per_kwh" not in result["result"].data
 
     @pytest.mark.parametrize(
         ("error", "expected"),
@@ -239,7 +259,6 @@ class TestReauth:
             "password": "new",
             "usage_days": 10,
             "enable_gas": False,
-            "gas_price_per_kwh": 0.0,
         }
         setup_entry.assert_awaited_once()
 
@@ -383,7 +402,6 @@ class TestReconfigure:
             "password": "new-secret-pw",
             "usage_days": 10,
             "enable_gas": False,
-            "gas_price_per_kwh": 0.0,
             "account_hash": account_hash(entry.entry_id, "A"),
         }
         setup_entry.assert_awaited_once()
@@ -528,46 +546,73 @@ class TestReconfigure:
 # ---------------------------------------------------------------------------
 
 
-class TestOptions:
+async def open_options(hass, entry, step=None):
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    if step is not None:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": step}
+        )
+    return result
+
+
+SCHEDULE = [
+    {"from": "2000-01-01", "price": 0.1},
+    {"from": "2026-07-01", "price": 0.2},
+]
+
+
+class TestOptionsMenu:
+    async def test_menu_shows_the_schedule(self, hass):
+        entry = make_entry(hass, options={"gas_prices": SCHEDULE})
+        result = await open_options(hass, entry)
+
+        assert result["type"] is FlowResultType.MENU
+        assert result["step_id"] == "init"
+        assert list(result["menu_options"]) == [
+            "settings",
+            "add_gas_price",
+            "remove_gas_price",
+        ]
+        assert result["description_placeholders"]["schedule"] == (
+            "- From the start: $0.1 per kWh\n- From 2026-07-01: $0.2 per kWh"
+        )
+
+    async def test_nothing_to_remove_without_prices(self, hass):
+        result = await open_options(hass, make_entry(hass))
+        assert list(result["menu_options"]) == ["settings", "add_gas_price"]
+        assert "No gas prices set" in result["description_placeholders"]["schedule"]
+
+
+class TestSettings:
     async def test_defaults_fall_back_to_what_was_entered_at_setup(self, hass):
-        entry = make_entry(hass)
-        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await open_options(hass, make_entry(hass), "settings")
 
         assert result["type"] is FlowResultType.FORM
-        assert result["step_id"] == "init"
+        assert result["step_id"] == "settings"
         fields = schema_fields(result)
+        assert set(fields) == {"usage_days", "enable_gas"}
         assert fields["usage_days"][0].default() == 10
         assert fields["enable_gas"][0].default() is False
-        assert fields["gas_price_per_kwh"][0].default() == 0.0
 
     async def test_defaults_prefer_current_options(self, hass):
-        entry = make_entry(
-            hass,
-            options={"usage_days": 90, "enable_gas": True, "gas_price_per_kwh": 0.12},
-        )
-        fields = schema_fields(
-            await hass.config_entries.options.async_init(entry.entry_id)
-        )
+        entry = make_entry(hass, options={"usage_days": 90, "enable_gas": True})
+        fields = schema_fields(await open_options(hass, entry, "settings"))
         assert fields["usage_days"][0].default() == 90
         assert fields["enable_gas"][0].default() is True
-        assert fields["gas_price_per_kwh"][0].default() == 0.12
 
-    @pytest.mark.parametrize(
-        "bad", [{"usage_days": 0}, {"usage_days": 366}, {"gas_price_per_kwh": -1}]
-    )
+    @pytest.mark.parametrize("bad", [{"usage_days": 0}, {"usage_days": 366}])
     async def test_out_of_range_values_are_refused(self, hass, bad):
-        entry = make_entry(hass)
-        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await open_options(hass, make_entry(hass), "settings")
         with pytest.raises(InvalidData):
             await hass.config_entries.options.async_configure(result["flow_id"], bad)
 
-    async def test_saving_changed_options_reloads_the_entry(self, hass, setup_entry):
-        entry = make_entry(hass)
+    async def test_saving_keeps_the_gas_prices_and_reloads(self, hass, setup_entry):
+        entry = make_entry(hass, options={"gas_prices": SCHEDULE})
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         setup_entry.reset_mock()
 
-        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await open_options(hass, entry, "settings")
         result = await hass.config_entries.options.async_configure(
             result["flow_id"], {"usage_days": 365, "enable_gas": True}
         )
@@ -577,6 +622,108 @@ class TestOptions:
         assert entry.options == {
             "usage_days": 365,
             "enable_gas": True,
-            "gas_price_per_kwh": 0.0,
+            "gas_prices": SCHEDULE,
         }
         setup_entry.assert_awaited_once()
+
+
+async def add_price(hass, entry, user_input):
+    result = await open_options(hass, entry, "add_gas_price")
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input
+    )
+
+
+class TestAddGasPrice:
+    async def test_date_defaults_to_this_month_in_new_zealand(self, hass, freezer):
+        # 11:30 UTC on 30 November is already 1 December in New Zealand.
+        entry = make_entry(hass)
+        freezer.move_to("2026-11-30 11:30:00+00:00")
+        result = await open_options(hass, entry, "add_gas_price")
+        assert schema_fields(result)["from"][0].default() == "2026-12-01"
+
+        freezer.move_to("2026-11-30 10:30:00+00:00")
+        result = await open_options(hass, entry, "add_gas_price")
+
+        fields = schema_fields(result)
+        assert isinstance(fields["from"][1], DateSelector)
+        assert fields["from"][0].default() == "2026-11-01"
+        assert "price" in fields
+
+    async def test_adds_a_change_in_date_order(self, hass):
+        entry = make_entry(hass, options={"usage_days": 30, "gas_prices": SCHEDULE})
+        result = await add_price(hass, entry, {"price": 0.15, "from": "2026-03-01"})
+
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert entry.options == {
+            "usage_days": 30,
+            "gas_prices": [
+                {"from": "2000-01-01", "price": 0.1},
+                {"from": "2026-03-01", "price": 0.15},
+                {"from": "2026-07-01", "price": 0.2},
+            ],
+        }
+
+    async def test_same_date_replaces_the_price(self, hass):
+        entry = make_entry(hass, options={"gas_prices": SCHEDULE})
+        await add_price(hass, entry, {"price": "0.25", "from": "2026-07-01"})
+        assert entry.options["gas_prices"] == [
+            {"from": "2000-01-01", "price": 0.1},
+            {"from": "2026-07-01", "price": 0.25},
+        ]
+
+    async def test_first_price_on_an_entry_without_prices(self, hass):
+        entry = make_entry(hass)
+        await add_price(hass, entry, {"price": 0.3, "from": "2026-11-01"})
+        assert entry.options == {"gas_prices": [{"from": "2026-11-01", "price": 0.3}]}
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"price": 0, "from": "2026-07-01"},
+            {"price": -0.1, "from": "2026-07-01"},
+            {"price": "x", "from": "2026-07-01"},
+            {"price": "nan", "from": "2026-07-01"},
+            {"price": float("inf"), "from": "2026-07-01"},
+            {"price": 0.1, "from": "2026-13-01"},
+            {"price": 0.1, "from": "yesterday"},
+        ],
+    )
+    async def test_bad_input_is_refused(self, hass, bad):
+        result = await open_options(hass, make_entry(hass), "add_gas_price")
+        with pytest.raises(InvalidData):
+            await hass.config_entries.options.async_configure(result["flow_id"], bad)
+
+
+class TestRemoveGasPrice:
+    async def test_offers_each_change(self, hass):
+        entry = make_entry(hass, options={"gas_prices": SCHEDULE})
+        result = await open_options(hass, entry, "remove_gas_price")
+
+        selector = schema_fields(result)["from"][1]
+        assert isinstance(selector, SelectSelector)
+        assert selector.config["options"] == [
+            {"value": "2000-01-01", "label": "From the start: $0.1 per kWh"},
+            {"value": "2026-07-01", "label": "From 2026-07-01: $0.2 per kWh"},
+        ]
+
+    async def test_removes_the_chosen_change(self, hass):
+        entry = make_entry(hass, options={"enable_gas": True, "gas_prices": SCHEDULE})
+        result = await open_options(hass, entry, "remove_gas_price")
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"from": "2026-07-01"}
+        )
+
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert entry.options == {
+            "enable_gas": True,
+            "gas_prices": [{"from": "2000-01-01", "price": 0.1}],
+        }
+
+    async def test_unknown_choice_is_refused(self, hass):
+        entry = make_entry(hass, options={"gas_prices": SCHEDULE})
+        result = await open_options(hass, entry, "remove_gas_price")
+        with pytest.raises(InvalidData):
+            await hass.config_entries.options.async_configure(
+                result["flow_id"], {"from": "2026-01-01"}
+            )

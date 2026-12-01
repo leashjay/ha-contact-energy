@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 import logging
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -17,6 +19,10 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    DateSelector,
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -27,21 +33,38 @@ from .const import (
     CONF_ACCOUNT_HASH,
     CONF_ENABLE_GAS,
     CONF_GAS_PRICE_PER_KWH,
+    CONF_GAS_PRICES,
     CONF_USAGE_DAYS,
     DEFAULT_USAGE_DAYS,
     DOMAIN,
+    GAS_PRICE_FROM_START,
     MAX_USAGE_DAYS,
     TITLE,
 )
-from .coordinator import account_hash
+from .coordinator import GasPrices, account_hash, gas_prices_of
+from .nz_time import contact_today
 
 _LOGGER = logging.getLogger(__name__)
 
 _USAGE_DAYS_VALIDATOR = vol.All(int, vol.Range(min=1, max=MAX_USAGE_DAYS))
 
+
 # 0 means "don't track gas cost" — Contact Energy's API reports no gas cost
 # data, so this is the only way to get a gas cost statistic at all.
-_GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), vol.Range(min=0))
+def _finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise vol.Invalid("not a number")
+    return value
+
+
+_GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), _finite, vol.Range(min=0))
+# A price change is a price: "no cost" is removing the change instead.
+_GAS_PRICE_CHANGE_VALIDATOR = vol.All(
+    vol.Coerce(float), _finite, vol.Range(min=0, min_included=False)
+)
+
+CONF_PRICE = "price"
+CONF_FROM = "from"
 
 _EMAIL_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.EMAIL, autocomplete="username")
@@ -103,7 +126,7 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Contact Energy."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -118,7 +141,16 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
                 self, user_input[CONF_EMAIL], user_input[CONF_PASSWORD]
             )
             if not errors:
-                return self.async_create_entry(title=TITLE, data=user_input)
+                data = dict(user_input)
+                price = data.pop(CONF_GAS_PRICE_PER_KWH, 0.0)
+                prices = (
+                    [{CONF_FROM: GAS_PRICE_FROM_START, CONF_PRICE: price}]
+                    if price > 0
+                    else []
+                )
+                return self.async_create_entry(
+                    title=TITLE, data=data, options={CONF_GAS_PRICES: prices}
+                )
 
         return self.async_show_form(
             step_id="user",
@@ -212,15 +244,53 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
         return ContactEnergyOptionsFlow()
 
 
+def _schedule_text(schedule: GasPrices) -> str:
+    """Describe the gas price schedule for the options menu."""
+    if not schedule:
+        return "No gas prices set, so gas cost isn't tracked."
+    lines = []
+    for start, price in schedule:
+        when = (
+            "From the start"
+            if start.isoformat() == GAS_PRICE_FROM_START
+            else f"From {start.isoformat()}"
+        )
+        lines.append(f"- {when}: ${price:g} per kWh")
+    return "\n".join(lines)
+
+
+def _stored(schedule: GasPrices) -> list[dict[str, Any]]:
+    """Return the schedule as stored in the options."""
+    return [
+        {CONF_FROM: start.isoformat(), CONF_PRICE: price} for start, price in schedule
+    ]
+
+
 class ContactEnergyOptionsFlow(OptionsFlowWithReload):
-    """Change the history and gas options; the entry reloads when they change."""
+    """Change the history, gas and gas price options.
+
+    Each step saves straight away; the entry reloads when the options change.
+    """
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        """Show the menu, with the gas price schedule."""
+        menu = ["settings", "add_gas_price"]
+        if self._schedule():
+            menu.append("remove_gas_price")
+        return self.async_show_menu(
+            step_id="init",
+            menu_options=menu,
+            description_placeholders={"schedule": _schedule_text(self._schedule())},
+        )
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         """Manage usage-history and gas-tracking options."""
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            return self._save(user_input)
 
         entry = self.config_entry
         current_usage_days = entry.options.get(
@@ -229,18 +299,71 @@ class ContactEnergyOptionsFlow(OptionsFlowWithReload):
         current_enable_gas = entry.options.get(
             CONF_ENABLE_GAS, entry.data.get(CONF_ENABLE_GAS, False)
         )
-        current_gas_price = entry.options.get(
-            CONF_GAS_PRICE_PER_KWH, entry.data.get(CONF_GAS_PRICE_PER_KWH, 0.0)
-        )
         options_schema = vol.Schema(
             {
                 vol.Optional(
                     CONF_USAGE_DAYS, default=current_usage_days
                 ): _USAGE_DAYS_VALIDATOR,
                 vol.Optional(CONF_ENABLE_GAS, default=current_enable_gas): bool,
-                vol.Optional(
-                    CONF_GAS_PRICE_PER_KWH, default=current_gas_price
-                ): _GAS_PRICE_VALIDATOR,
             }
         )
-        return self.async_show_form(step_id="init", data_schema=options_schema)
+        return self.async_show_form(step_id="settings", data_schema=options_schema)
+
+    async def async_step_add_gas_price(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Add a gas price that applies from a date, replacing one from the same date."""
+        if user_input is not None:
+            start = date.fromisoformat(user_input[CONF_FROM])
+            schedule = [(s, p) for s, p in self._schedule() if s != start]
+            schedule.append((start, user_input[CONF_PRICE]))
+            schedule.sort()
+            return self._save({CONF_GAS_PRICES: _stored(schedule)})
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_PRICE): _GAS_PRICE_CHANGE_VALIDATOR,
+                vol.Required(
+                    CONF_FROM, default=contact_today().replace(day=1).isoformat()
+                ): DateSelector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="add_gas_price",
+            data_schema=schema,
+            description_placeholders={"schedule": _schedule_text(self._schedule())},
+        )
+
+    async def async_step_remove_gas_price(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Remove one gas price change."""
+        schedule = self._schedule()
+        if user_input is not None:
+            start = date.fromisoformat(user_input[CONF_FROM])
+            return self._save(
+                {CONF_GAS_PRICES: _stored([e for e in schedule if e[0] != start])}
+            )
+
+        choices = [
+            SelectOptionDict(
+                value=start.isoformat(),
+                label=_schedule_text([(start, price)]).removeprefix("- "),
+            )
+            for start, price in schedule
+        ]
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_FROM): SelectSelector(
+                    SelectSelectorConfig(options=choices)
+                )
+            }
+        )
+        return self.async_show_form(step_id="remove_gas_price", data_schema=schema)
+
+    def _schedule(self) -> GasPrices:
+        return gas_prices_of(self.config_entry)
+
+    def _save(self, changes: dict[str, Any]) -> ConfigFlowResult:
+        """Save the options with these changes, keeping the others."""
+        return self.async_create_entry(data={**self.config_entry.options, **changes})

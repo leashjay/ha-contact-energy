@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
@@ -11,7 +13,13 @@ from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.typing import ConfigType
 
 from .api import ContactEnergyClient
-from .const import DOMAIN, TITLE
+from .const import (
+    CONF_GAS_PRICE_PER_KWH,
+    CONF_GAS_PRICES,
+    DOMAIN,
+    GAS_PRICE_FROM_START,
+    TITLE,
+)
 from .coordinator import ContactEnergyConfigEntry, ContactEnergyCoordinator
 from .history import async_delete_stuck_day_issue
 from .services import async_setup_services
@@ -40,6 +48,13 @@ async def async_setup_entry(
     and any days missed while Home Assistant was off, load in the background.
     """
     _warn_if_several_entries(hass)
+    if CONF_GAS_PRICES not in entry.options:
+        # Version 2.2.0 or earlier ran on this entry after it was migrated and
+        # saved its options without the schedule (it only knows a single
+        # price). Fold that price back in, as the migration does.
+        data, options = _with_gas_schedule(entry)
+        hass.config_entries.async_update_entry(entry, data=data, options=options)
+        _LOGGER.info("Moved a single gas price into the gas price schedule")
     client = ContactEnergyClient(entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
     coordinator = ContactEnergyCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
@@ -70,6 +85,11 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     address. The unique IDs move to the entry ID, keeping each entity's
     entity ID, name and history; a title that is just the email becomes
     "Contact Energy".
+
+    1.2 → 1.3: the single gas price (in the options, or the setup data if
+    the options were never saved) becomes a price schedule starting
+    2000-01-01, so every month keeps the price it had; 0 becomes an empty
+    schedule.
     """
     if entry.version > 1:
         return False
@@ -93,7 +113,42 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         else:
             hass.config_entries.async_update_entry(entry, minor_version=2)
         _LOGGER.debug("Migrated config entry to version 1.2")
+    if entry.version == 1 and entry.minor_version < 3:
+        data, options = _with_gas_schedule(entry)
+        hass.config_entries.async_update_entry(
+            entry, data=data, options=options, minor_version=3
+        )
+        _LOGGER.debug("Migrated config entry to version 1.3")
     return True
+
+
+def _with_gas_schedule(entry: ConfigEntry) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the entry's data and options with a single gas price made a schedule.
+
+    The price comes from the options, or the setup data if the options don't
+    have one, and is removed from both. Above 0 it becomes one entry from
+    2000-01-01, so every month keeps the price it had; otherwise the schedule
+    is empty. A schedule already in the options is kept.
+    """
+    data = dict(entry.data)
+    options = dict(entry.options)
+    from_data = data.pop(CONF_GAS_PRICE_PER_KWH, None)
+    from_options = options.pop(CONF_GAS_PRICE_PER_KWH, None)
+    price = _price(from_options if from_options is not None else from_data)
+    options.setdefault(
+        CONF_GAS_PRICES,
+        [{"from": GAS_PRICE_FROM_START, "price": price}] if price > 0 else [],
+    )
+    return data, options
+
+
+def _price(value: Any) -> float:
+    """Return a stored gas price as a float; 0 if it isn't a usable price."""
+    try:
+        price = float(value)
+    except TypeError, ValueError:
+        return 0.0
+    return price if math.isfinite(price) and price > 0 else 0.0
 
 
 @callback

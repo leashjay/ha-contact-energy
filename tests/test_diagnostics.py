@@ -89,13 +89,16 @@ async def test_settings_and_state_without_the_login(hass, hass_client, client):
                 "usage_days": 5,
                 "account_hash": "**REDACTED**",
             },
-            "options": {"enable_gas": True, "gas_price_per_kwh": 0.25},
+            "options": {
+                "enable_gas": True,
+                "gas_prices": [{"from": "2000-01-01", "price": 0.25}],
+            },
         },
         "state": "loaded",
         "coordinator": {
             "usage_days": 5,
             "enable_gas": True,
-            "gas_price_per_kwh": 0.25,
+            "gas_prices": [{"from": "2000-01-01", "price": 0.25}],
             "last_update_success": True,
             "last_exception": None,
             "history_busy": False,
@@ -119,7 +122,7 @@ async def test_settings_only_when_not_loaded(hass, hass_client, client):
     assert "coordinator" not in diagnostics
     assert diagnostics["entry"]["options"] == {
         "enable_gas": True,
-        "gas_price_per_kwh": 0.25,
+        "gas_prices": [{"from": "2000-01-01", "price": 0.25}],
     }
     text = json.dumps(diagnostics)
     for secret in SECRETS:
