@@ -7,10 +7,17 @@ TITLE = "Contact Energy"
 CONF_USAGE_DAYS = "usage_days"
 CONF_ACCOUNT_HASH = "account_hash"
 CONF_ENABLE_GAS = "enable_gas"
+# A single gas price per kWh: entered at setup, and how options stored it
+# before the price schedule (entry version 1.2).
 CONF_GAS_PRICE_PER_KWH = "gas_price_per_kwh"
 # Rates (NZD per kWh) that replace the bill's; absent means use the bill.
 CONF_PEAK_RATE = "peak_rate"
 CONF_OFFPEAK_RATE = "offpeak_rate"
+# The gas price schedule: [{"from": "YYYY-MM-DD", "price": float}], sorted.
+CONF_GAS_PRICES = "gas_prices"
+# "From" date of a price that applies to all gas usage: the setup price and a
+# migrated single price, which before the schedule applied to every month.
+GAS_PRICE_FROM_START = "2000-01-01"
 DEFAULT_USAGE_DAYS = 90
 # Upper bound for "days of usage": stops a typo sending thousands of requests to Contact.
 MAX_USAGE_DAYS = 365

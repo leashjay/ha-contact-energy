@@ -45,7 +45,10 @@ async def async_get_config_entry_diagnostics(
         "coordinator": {
             "usage_days": coordinator.usage_days,
             "enable_gas": coordinator.enable_gas,
-            "gas_price_per_kwh": coordinator.gas_price_per_kwh,
+            "gas_prices": [
+                {"from": start.isoformat(), "price": price}
+                for start, price in coordinator.gas_prices
+            ],
             "last_update_success": coordinator.last_update_success,
             # The type only: the message could name a URL or account.
             "last_exception": (
