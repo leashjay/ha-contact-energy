@@ -1,7 +1,7 @@
 """Tests for ContactEnergyClient, with Contact's API mocked by requests-mock."""
 
 from dataclasses import fields, is_dataclass, replace
-from datetime import date
+from datetime import date, timedelta
 import threading
 import logging
 import time
@@ -11,15 +11,18 @@ import requests
 
 from custom_components.contact_energy.api import (
     API_KEYS,
+    RANGE_CACHE_SECONDS,
     TOKEN_JUST_ISSUED,
     TOKEN_MAX_AGE,
     URL_BASE,
+    BillDetails,
     CannotConnect,
     ContactEnergyClient,
     ContactEnergyError,
     InvalidAuth,
     NoAccount,
     Session,
+    parse_bill,
 )
 
 LOGIN = f"{URL_BASE}/login/v2"
@@ -947,3 +950,593 @@ class TestDataMinimisation:
         client.sign_in()
         client.fetch_hourly_usage(date(2026, 5, 1))
         assert not [r for r in contact.mock.request_history if "/accounts" in r.path]
+
+
+# ---------------------------------------------------------------------------
+# Date ranges: one request for several days, with a check every day is there
+# ---------------------------------------------------------------------------
+
+D1 = date(2026, 5, 1)
+
+
+def point_on(day, hour=0, value="1.0"):
+    return {
+        "date": f"{day.isoformat()}T{hour:02d}:00:00.000+1200",
+        "value": value,
+    }
+
+
+def week(first=D1, days=7):
+    return [first + timedelta(days=i) for i in range(days)]
+
+
+class RangeContact:
+    """The usage endpoint for contract 2: points for each day in `published`,
+    answering a range with every day (honoured) or only the first day."""
+
+    def __init__(self, contact, *, honoured=True, published=()):
+        self.honoured = honoured
+        self.published = set(published)
+        self.fail: dict[tuple[str, str], int] = {}
+        # Days answered on their own with hours that have no value yet.
+        self.placeholders: set[date] = set()
+        self.usage = contact.mock.post(usage_url(2), json=self._answer)
+
+    def _answer(self, request, context):
+        first = date.fromisoformat(request.qs["from"][0])
+        last = date.fromisoformat(request.qs["to"][0])
+        if (status := self.fail.get((str(first), str(last)))) is not None:
+            context.status_code = status
+            return None
+        if not self.honoured:
+            last = first
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        if first == last and first in self.placeholders:
+            return [point_on(first, h, value=None) for h in (0, 1)]
+        return [point_on(d, h) for d in days if d in self.published for h in (0, 1)]
+
+    def requests(self):
+        return [
+            (date.fromisoformat(r.qs["from"][0]), date.fromisoformat(r.qs["to"][0]))
+            for r in self.usage.request_history
+        ]
+
+
+def walk(client, days):
+    """Ask for each day in turn, as the coordinator does; return points per day."""
+    return {d: client.fetch_hourly_usage(d, days[-1]) for d in days}
+
+
+class TestRangeFetching:
+    def test_an_honoured_range_is_one_request(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days)
+
+        got = walk(client, days)
+
+        assert api.requests() == [(days[0], days[-1])]
+        assert got == {d: [point_on(d, 0), point_on(d, 1)] for d in days}
+        assert client._use_ranges
+
+    def test_unpublished_recent_days_are_not_a_dishonoured_range(self, client, contact):
+        """The last two days aren't published yet (Contact's lag). They are
+        checked one by one, come back empty too, and ranges stay in use."""
+        days = week()
+        api = RangeContact(contact, published=days[:5])
+
+        got = walk(client, days)
+
+        assert api.requests() == [
+            (days[0], days[-1]),
+            (days[5], days[5]),
+            (days[6], days[6]),
+        ]
+        assert got[days[5]] == got[days[6]] == []
+        assert client._use_ranges
+        # The next run still asks for a range.
+        walk(client, week(days[1]))
+        assert api.requests()[3] == (days[1], days[1] + timedelta(days=6))
+
+    def test_a_range_answered_with_the_first_day_only(self, client, contact):
+        """Contact has been seen answering a range with only its first day:
+        the rest is fetched day by day, and from then on every day is."""
+        days = week()
+        api = RangeContact(contact, honoured=False, published=days)
+
+        got = walk(client, days)
+
+        assert got == {d: [point_on(d, 0), point_on(d, 1)] for d in days}
+        assert api.requests() == [(days[0], days[-1])] + [(d, d) for d in days[1:]]
+        assert not client._use_ranges
+
+        later = week(date(2026, 6, 1), 3)
+        api.published.update(later)
+        walk(client, later)
+        assert api.requests()[7:] == [(d, d) for d in later]
+
+    def test_unpublished_days_with_valueless_hours_keep_ranges(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days[:5])
+        api.placeholders = {days[5], days[6]}
+
+        walk(client, days)
+
+        assert client._use_ranges
+        walk(client, week(days[1]))
+        assert api.requests()[3] == (days[1], days[1] + timedelta(days=6))
+
+    def test_a_missing_day_in_the_middle(self, client, contact):
+        """A day with no points before days that have them is fetched on its
+        own; if it is empty on its own too, ranges stay in use."""
+        days = week()
+        api = RangeContact(contact, published=[d for d in days if d != days[2]])
+
+        got = walk(client, days)
+
+        assert got[days[2]] == []
+        assert api.requests() == [(days[0], days[-1]), (days[2], days[2])]
+        assert client._use_ranges
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            {"status_code": 500},
+            {"status_code": 502},
+            {"status_code": 401},
+            {"text": "not json"},
+            {"json": {"error": "x"}},
+            {"exc": requests.ConnectionError},
+        ],
+    )
+    def test_a_failed_range_switches_to_one_day_at_a_time(
+        self, client, contact, caplog, failure
+    ):
+        """No sign-in and retry for the range, no error logged, and no range
+        again: a 7-day refresh costs 8 requests once, then 7, as before."""
+        client.sign_in()
+        age(client, TOKEN_JUST_ISSUED + 1)
+        days = week()
+        api = RangeContact(contact, published=days)
+        ranged = contact.mock.post(
+            usage_url(2),
+            additional_matcher=lambda r: r.qs["from"] != r.qs["to"],
+            **failure,
+        )
+
+        got = walk(client, days)
+
+        assert got == {d: [point_on(d, 0), point_on(d, 1)] for d in days}
+        assert ranged.call_count == 1
+        assert api.requests() == [(d, d) for d in days]
+        assert contact.sign_ins() == 1
+        assert client._use_ranges
+        assert not [r for r in caplog.records if r.levelname in ("ERROR", "WARNING")]
+
+        walk(client, week(days[1]))
+        assert ranged.call_count == 1
+        assert len(api.requests()) == 14
+
+    def test_the_next_run_tries_a_range_again_after_one_failed(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days)
+        api.fail[(str(days[0]), str(days[-1]))] = 502
+        walk(client, days)
+
+        api.fail.clear()
+        client.forget_range()
+        walk(client, days)
+
+        assert api.requests()[-1] == (days[0], days[-1])
+        assert len(api.requests()) == 1 + 7 + 1
+
+    def test_days_still_fail_one_by_one_after_a_failed_range(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days)
+        api.fail[(str(days[0]), str(days[-1]))] = 500
+        api.fail[(str(days[0]), str(days[0]))] = 500
+        client.sign_in()
+
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(days[0], days[-1])
+        assert client.fetch_hourly_usage(days[1], days[-1]) == [
+            point_on(days[1], 0),
+            point_on(days[1], 1),
+        ]
+
+    def test_a_day_the_range_left_out_can_still_fail(self, client, contact):
+        days = week()
+        api = RangeContact(contact, published=days[:2])
+        api.fail[(str(days[3]), str(days[3]))] = 500
+
+        assert client.fetch_hourly_usage(days[2], days[-1]) == []
+        with pytest.raises(CannotConnect):
+            client.fetch_hourly_usage(days[3], days[-1])
+
+    def test_a_refused_password_is_raised(self, client, contact):
+        client.sign_in()
+        contact.mock.post(LOGIN, status_code=401)
+        contact.mock.post(usage_url(2), status_code=401)
+        age(client, TOKEN_JUST_ISSUED + 1)
+        with pytest.raises(InvalidAuth):
+            client.fetch_hourly_usage(D1, D1 + timedelta(days=6))
+
+    def test_ranges_are_at_most_31_days(self, client, contact):
+        days = week(D1, 40)
+        api = RangeContact(contact, published=days)
+
+        walk(client, days)
+
+        assert api.requests() == [
+            (days[0], days[30]),
+            (days[31], days[39]),
+        ]
+
+    @pytest.mark.parametrize("through", [None, D1, D1 - timedelta(days=1)])
+    def test_a_single_day(self, client, contact, through):
+        api = RangeContact(contact, published=[D1])
+        assert client.fetch_hourly_usage(D1, through) == [
+            point_on(D1, 0),
+            point_on(D1, 1),
+        ]
+        assert api.requests() == [(D1, D1)]
+
+    def test_points_outside_the_range_are_dropped(self, client, contact):
+        unreadable = {"date": "garbage", "value": "1"}
+        contact.mock.post(
+            usage_url(2),
+            json=[
+                point_on(D1 - timedelta(days=1)),
+                point_on(D1),
+                unreadable,
+                point_on(D1 + timedelta(days=1)),
+                point_on(D1 + timedelta(days=9)),
+            ],
+        )
+        last = D1 + timedelta(days=1)
+        assert client.fetch_hourly_usage(D1, last) == [point_on(D1), unreadable]
+        assert client.fetch_hourly_usage(last, last) == [point_on(last)]
+
+    def test_kept_days_expire(self, client, contact, monkeypatch):
+        days = week()
+        api = RangeContact(contact, published=days)
+        client.fetch_hourly_usage(days[0], days[-1])
+        now = time.monotonic()
+        monkeypatch.setattr(
+            "custom_components.contact_energy.api.time.monotonic",
+            lambda: now + RANGE_CACHE_SECONDS + 1,
+        )
+
+        client.fetch_hourly_usage(days[1], days[-1])
+
+        assert api.requests() == [(days[0], days[-1]), (days[1], days[-1])]
+
+    def test_asking_for_a_day_again_fetches_it_again(self, client, contact):
+        """A second run soon after the first must see fresh data."""
+        days = week()
+        api = RangeContact(contact, published=days[:5])
+        walk(client, days)
+        api.published.add(days[5])
+
+        got = walk(client, days)
+
+        assert got[days[5]] == [point_on(days[5], 0), point_on(days[5], 1)]
+        assert api.requests()[3] == (days[0], days[-1])
+
+    def test_spaces_a_range_and_the_day_after_it(self, client, contact, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr(
+            "custom_components.contact_energy.api.time.sleep", sleeps.append
+        )
+        monkeypatch.setattr(
+            "custom_components.contact_energy.api.REQUEST_SPACING_SECONDS", 0.2
+        )
+        RangeContact(contact, published=[])
+        client.fetch_hourly_usage(D1, D1 + timedelta(days=6))
+        assert sleeps == [0.2]
+
+
+# ---------------------------------------------------------------------------
+# Business partner id and the bill
+# ---------------------------------------------------------------------------
+
+BILL_URL = f"{URL_BASE}/interactive-bill"
+
+BILL = {
+    "TotalAmount": "615.67",
+    "NextBillDate": "2026-09-17T00:00:00+12:00",
+    "StartBillingPeriod": "2026-08-18T00:00:00+12:00",
+    "EndBillingPeriod": "2026-09-17T00:00:00+12:00",
+    "VariableCharges": [
+        {"Description": "7AM - 9PM", "Price": "32.700", "CurrencyType": "cents"},
+        {"Description": "9PM - 7AM", "Price": "16.100", "CurrencyType": "cents"},
+    ],
+    "FixedCharges": [{"LineItemType": "ZCODLY", "Price": "2.885"}],
+}
+
+
+class TestBusinessPartner:
+    def test_comes_from_the_login(self, client, contact):
+        contact.mock.post(LOGIN, json={"token": "tok", "bp": "5550001"})
+        assert client.sign_in().business_partner == "5550001"
+
+    def test_falls_back_to_the_customer_answer(self, client, contact):
+        contact.mock.get(CUSTOMER, json={**accounts(2), "bp": 5550002})
+        assert client.sign_in().business_partner == "5550002"
+
+    @pytest.mark.parametrize("bp", [None, "", {"id": 1}, ["1"], True])
+    def test_none_without_a_usable_id(self, client, contact, bp):
+        contact.mock.post(LOGIN, json={"token": "tok", "bp": bp})
+        assert client.sign_in().business_partner is None
+
+    def test_not_in_the_repr(self, client, contact):
+        contact.mock.post(LOGIN, json={"token": "tok", "bp": "5550001"})
+        assert "5550001" not in repr(client.sign_in())
+
+
+@pytest.fixture
+def billed(contact):
+    contact.mock.post(LOGIN, json={"token": "tok", "bp": "5550001"})
+    return contact
+
+
+class TestFetchBill:
+    def test_request(self, client, billed):
+        bill = billed.mock.get(BILL_URL, json=BILL)
+
+        client.fetch_bill_details()
+
+        request = bill.last_request
+        assert request.qs == {"ba": ["1"], "bp": ["5550001"]}
+        assert request.headers["x-api-key"] == API_KEYS[0]
+        assert request.headers["session"] == "sess"
+        assert request.headers["authorization"] == "tok"
+
+    def test_reads_the_bill(self, client, billed):
+        billed.mock.get(BILL_URL, json=BILL)
+        assert client.fetch_bill_details() == BillDetails(
+            peak_rate=0.327,
+            offpeak_rate=0.161,
+            daily_charge=2.885,
+            next_bill_date=date(2026, 9, 17),
+            next_bill_amount=615.67,
+        )
+
+    def test_no_business_partner_is_no_account(self, client, contact):
+        bill = contact.mock.get(BILL_URL, json=BILL)
+        with pytest.raises(NoAccount):
+            client.fetch_bill_details()
+        assert not bill.called
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status_code": 500},
+            {"status_code": 401},
+            {"exc": requests.ConnectionError("https://secret")},
+            {"text": "not json"},
+            {"json": [BILL]},
+        ],
+    )
+    def test_failures_are_cannot_connect(self, client, billed, kwargs):
+        billed.mock.get(BILL_URL, **kwargs)
+        with pytest.raises(CannotConnect):
+            client.fetch_bill_details()
+
+
+def charge(description, price, currency="cents"):
+    return {"Description": description, "Price": price, "CurrencyType": currency}
+
+
+class TestParseBill:
+    def test_empty_bill_reads_nothing(self):
+        assert parse_bill({}) == BillDetails()
+
+    @pytest.mark.parametrize(
+        ("charges", "peak", "offpeak"),
+        [
+            # words
+            ([charge("Day", "30"), charge("Night", "15")], 0.3, 0.15),
+            ([charge("Anytime", "30"), charge("Off-peak", "15")], 0.3, 0.15),
+            ([charge("Peak", "30"), charge("Offpeak", "15")], 0.3, 0.15),
+            ([charge("Peak", "30"), charge("Free hour of power", "0")], 0.3, 0.0),
+            # time ranges, 12- and 24-hour
+            ([charge("7am - 11pm", "30"), charge("11pm - 7am", "15")], 0.3, 0.15),
+            ([charge("07:00-21:00", "30"), charge("21:00 to 07:00", "15")], 0.3, 0.15),
+            ([charge("9PM - 12AM", "0")], None, 0.0),
+            # dollars
+            ([charge("Peak", "0.30", "dollars")], 0.3, None),
+            ([charge("Peak", "$0.30", "Dollars")], 0.3, None),
+            # a single anytime rate
+            ([charge("Uncontrolled", 28.5)], 0.285, None),
+            # two different peak prices: not sure which
+            ([charge("Peak", "30"), charge("Levy", "0.1")], None, None),
+            # the same price twice is fine
+            (
+                [charge("Weekday 7AM - 9PM", "30"), charge("Weekend 7AM - 9PM", "30")],
+                0.3,
+                None,
+            ),
+            # gas charges are ignored
+            ([charge("Peak", "30"), charge("Gas usage", "12")], 0.3, None),
+            # dollars without a CurrencyType read as cents: too low, unknown
+            (
+                [{"Description": "Peak", "Price": "0.30"}, charge("Night", "15")],
+                None,
+                None,
+            ),
+            ([charge("Peak", "1.9")], None, None),
+            ([charge("Peak", "2")], 0.02, None),
+            # implausible rate: neither rate trusted
+            ([charge("Peak", "300", "dollars"), charge("Night", "15")], None, None),
+            # unreadable lines are skipped
+            (
+                [
+                    charge("Peak", "x"),
+                    charge("Peak", "30"),
+                    "junk",
+                    charge("Night", "-1"),
+                ],
+                0.3,
+                None,
+            ),
+            ([charge("Peak", "30", "pounds")], None, None),
+            ([charge(None, "30")], 0.3, None),
+            ([charge("25 - 3 nonsense", "30")], 0.3, None),
+            ([charge("13pm - 7am", "30")], 0.3, None),
+            ("not a list", None, None),
+        ],
+    )
+    def test_rates(self, charges, peak, offpeak):
+        bill = parse_bill({"VariableCharges": charges})
+        assert (bill.peak_rate, bill.offpeak_rate) == (
+            pytest.approx(peak) if peak is not None else None,
+            pytest.approx(offpeak) if offpeak is not None else None,
+        )
+
+    @pytest.mark.parametrize(
+        ("fixed", "expected"),
+        [
+            ([{"LineItemType": "ZCODLY", "Price": "2.885"}], 2.885),
+            (
+                [
+                    {"LineItemType": "OTHER", "Price": "9"},
+                    {"LineItemType": "ZCODLY", "Price": 1.5},
+                ],
+                1.5,
+            ),
+            ([{"Description": "Daily charge", "Price": "2.1"}], 2.1),
+            ([{"Price": "210", "CurrencyType": "cents"}], 2.1),
+            ([{"Price": "1"}, {"Price": "2"}], None),
+            ([{"Price": "45"}], None),
+            ([{"Price": "x"}], None),
+            ([], None),
+            (None, None),
+        ],
+    )
+    def test_daily_charge(self, fixed, expected):
+        assert parse_bill({"FixedCharges": fixed}).daily_charge == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("2026-09-17T00:00:00+12:00", date(2026, 9, 17)),
+            ("2026-09-17", date(2026, 9, 17)),
+            ("17/09/2026", None),
+            (20260917, None),
+            (None, None),
+        ],
+    )
+    def test_next_bill_date(self, value, expected):
+        assert parse_bill({"NextBillDate": value}).next_bill_date == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("615.67", 615.67),
+            ("$1,234.50", 1234.5),
+            (12, 12.0),
+            ("NaN", None),
+            ("x", None),
+            (True, None),
+            (None, None),
+        ],
+    )
+    def test_next_bill_amount(self, value, expected):
+        assert parse_bill({"TotalAmount": value}).next_bill_amount == expected
+
+
+class TestBillPrivacy:
+    """The bill names the customer and their address: none of it may be
+    kept, logged or raised with, whatever happens to the request."""
+
+    SECRETS = (
+        "Pat Example",
+        "1 Example Street",
+        "Exampletown 9999",
+        "5550001",
+        "ACC-7777777",
+        "premise-77",
+        "pat@example.com",
+    )
+    BODY = {
+        **BILL,
+        "CustomerName": "Pat Example",
+        "PremiseAddress": "1 Example Street, Exampletown 9999",
+        "Address": {"Line1": "1 Example Street", "City": "Exampletown 9999"},
+        "AccountNumber": "ACC-7777777",
+        "BusinessPartner": "5550001",
+        "PremiseId": "premise-77",
+        "Email": "pat@example.com",
+        "VariableCharges": [
+            *BILL["VariableCharges"],
+            charge("Pat Example at 1 Example Street", "x"),
+        ],
+    }
+
+    def assert_nothing_kept(self, client, caplog, error=None):
+        for value in everything_reachable(client):
+            if isinstance(value, str):
+                for secret in self.SECRETS[:3] + self.SECRETS[4:]:
+                    assert secret not in value
+        ours = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name.startswith("custom_components.contact_energy")
+        ]
+        if error is not None:
+            ours += [repr(error), str(error), repr(error.__cause__)]
+        for text in ours:
+            for secret in self.SECRETS:
+                assert secret not in text
+        # Libraries log request URLs at DEBUG level, which carry the ids
+        # (as for every usage request); never the response.
+        for record in caplog.records:
+            for secret in self.SECRETS[:3] + self.SECRETS[4:]:
+                assert secret not in record.getMessage()
+
+    def test_a_good_bill(self, client, billed, caplog):
+        caplog.set_level("DEBUG")
+        billed.mock.get(BILL_URL, json=self.BODY)
+
+        bill = client.fetch_bill_details()
+
+        assert bill.peak_rate == pytest.approx(0.327)
+        for value in everything_reachable(bill):
+            assert not isinstance(value, str)
+        self.assert_nothing_kept(client, caplog)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status_code": 500, "json": BODY},
+            {"status_code": 200, "json": [BODY]},
+            {"status_code": 200, "text": "<html>Pat Example, 1 Example Street"},
+            {"exc": requests.ConnectionError("Pat Example 1 Example Street")},
+        ],
+    )
+    def test_a_failed_bill(self, client, billed, caplog, kwargs):
+        caplog.set_level("DEBUG")
+        billed.mock.get(BILL_URL, **kwargs)
+
+        with pytest.raises(CannotConnect) as err:
+            client.fetch_bill_details()
+
+        assert err.value.args == ()
+        assert err.value.__cause__ is None
+        self.assert_nothing_kept(client, caplog, err.value)
+
+    def test_accounts_endpoint_is_never_called(self, client, billed):
+        billed.mock.get(BILL_URL, json=self.BODY)
+        client.fetch_bill_details()
+        assert not [r for r in billed.mock.request_history if "/accounts" in r.path]
+
+
+def test_forget_range_fetches_afresh(client, contact):
+    days = week()
+    api = RangeContact(contact, published=days)
+    client.fetch_hourly_usage(days[0], days[-1])
+
+    client.forget_range()
+    client.fetch_hourly_usage(days[1], days[-1])
+
+    assert api.requests() == [(days[0], days[-1]), (days[1], days[-1])]

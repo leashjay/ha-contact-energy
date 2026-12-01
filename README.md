@@ -29,6 +29,7 @@ Meets the Gold rules of Home Assistant's [Integration Quality Scale](https://dev
 - ⚡ **Hourly electricity** usage (kWh) and cost (NZD), including off-peak and free-power hours
 - 🔥 **Monthly gas** usage, with an optional price per kWh for cost (dual-fuel accounts)
 - 📈 Feeds the **Energy Dashboard** directly, with no template sensors or YAML
+- 🧾 **Rates and next bill** from your Contact bill: peak and off-peak rate, the rate right now, daily charge, next bill date and amount
 - ⏪ **Loads up to a year of history** in the background
 - 🔁 Keeps recent days up to date, signs in again when Contact's sign-in expires, and asks you to sign in again if your password changes
 - 🛠️ A **Rebuild history** action that repairs negative bars and gaps left by older versions
@@ -80,6 +81,7 @@ Click **Add integration** above, or go to **Settings → Devices & services → 
 | Days of usage history | 90 | 1 to 365. The last 7 days load during setup; the rest loads in the background, with a progress notification. Days missed while Home Assistant was off also load in the background |
 | Track gas usage | off | For dual-fuel accounts |
 | Gas price per kWh | 0 | Optional. Contact reports no gas cost, so this is the only way to get one. Applies to all your gas usage until you add a price change (see below). `0` skips gas cost |
+| Peak rate / Off-peak rate | empty | Only under **Configure → Settings**. Dollars per kWh (for example `0.30` for 30 cents), up to $2. They replace the rates read from your bill in the rate and **Current price** sensors. Leave empty to use the bill's |
 
 Only one Contact Energy login can be set up. Everything except the login can be changed later under **Settings → Devices & services → Contact Energy → Configure**. Raising the days of history loads the extra days in the background.
 
@@ -89,7 +91,8 @@ To change the email address or password, use **⋮ → Reconfigure** on the same
 
 - **Where it's stored:** your email address and password are saved in Home Assistant's configuration storage (`/config/.storage`), in plain text, like every other integration's login. Anyone who can read your Home Assistant files or an unencrypted backup can read them, so keep backups encrypted (Home Assistant's default).
 - **Where it's sent:** only to Contact Energy's API (`api.contact-digital-prod.net`), over HTTPS, to sign in.
-- **What's never kept:** the integration doesn't log your email address, password, sign-in token or Contact's responses, and it doesn't fetch or store your address or other account details. From your account it keeps only the account and contract numbers it needs to ask for usage.
+- **What's never kept:** the integration doesn't log your email address, password, sign-in token or Contact's responses, and it doesn't fetch or store your address or other account details. From your account it keeps only the account and contract numbers and the business partner ID it needs to ask for usage and your bill, in memory.
+- **Your bill:** it's read about once a day for the rate and bill sensors. Only the numbers and dates those sensors show are kept; your name, address and the rest of the bill aren't stored or logged.
 - **If you change your Contact email address:** enter the new one under **⋮ → Reconfigure** (see [Setup](#setup)).
 - **If you change your Contact password:** the next update is refused, the integration stops using the old password (so it can't lock your Contact account), and Home Assistant shows a notice asking you to sign in again. Enter your new password there; your history is kept.
 
@@ -118,6 +121,9 @@ Go to **Settings → Dashboards → Energy → Configure** and add:
 Hours in a genuinely free period add to **Electricity Usage** (kWh) but not to **Electricity Cost**. Hours at a cheaper off-peak *rate* are charged at that rate and included in Electricity Cost like any other usage. The cost is what Contact reports for each hour, not an estimate.
 
 </details>
+
+> [!WARNING]
+> **Use the Electricity Cost statistic, not Current price, for electricity cost.** Electricity Cost is what Contact actually charged for each hour. The Energy Dashboard can instead work out cost from a price entity such as **Current price**, but that's an estimate (it relies on the off-peak hours being worked out correctly, and leaves out free hours and discounts). Never use both: picking Current price as well as the Electricity Cost statistic counts the cost twice.
 
 <details>
 <summary><b>Gas cost and price changes</b></summary>
@@ -167,6 +173,7 @@ The last two days stay empty until Contact publishes them. `period: day` groups 
 - **Missed days:** if a day can't be fetched, the update stops there and tries that day and the ones after it again at the next update. Nothing is skipped, so a day Contact can't supply holds up the days after it until it can (a repair under **Settings → Repairs** names the day). Days missed while Contact couldn't be reached, or while Home Assistant was off, are fetched in the background (up to 31 days per update), as far back as your days of history, so your totals don't get gaps. If Contact is unreachable, an update gives up after three failed requests.
 - **Days are New Zealand days,** whatever time zone Home Assistant uses, because that's how Contact reports them.
 - **Signing in:** Contact's sign-in expires after a few hours, so the integration signs in again once its sign-in is 30 minutes old, and once more if Contact returns a server error. If Contact can't be reached when Home Assistant starts, Home Assistant retries setup later. If Contact answers but the login has no account with a contract, setup stops with an error rather than retrying.
+- **Fewer requests:** usage is asked for several days at a time (7 for the regular update, up to 31 when loading history). Contact has been seen answering only the first day of a range, so any day that comes back empty is checked on its own; if Contact isn't answering ranges properly, the integration goes back to one request per day until Home Assistant restarts. If a range request fails, the rest of that update asks for one day at a time and the next update tries a range again.
 - **Where the numbers go:** into Home Assistant's **long-term statistics**, not into sensors. The **Contact Energy Usage** and **Contact Energy Gas usage** entities are hidden diagnostic entities on a **Contact Energy** service device, and always read `0`: they only exist so the integration has entities. New installs add them disabled; you can enable them on the device page, but updates don't depend on them. The gas one is removed when gas tracking is turned off. To see your data, use the [Energy Dashboard](#energy-dashboard) or **Developer tools → Statistics**. Disabling these entities doesn't stop updates; to stop the integration, disable or remove it (see [Remove](#remove)).
 - Each update carries on from the totals already stored, so re-reading recent days never makes earlier history jump or go negative. It rewrites every hour it re-reads, including hours with no usage, so no out-of-date total is left behind. If Contact returns nothing at all for a day, that day keeps the usage already recorded for it rather than being wiped, and so do the hours Contact hasn't published yet.
 - **Problems** that hold up loading history, such as a day Contact can't supply, show under **Settings → Repairs** until they clear.
@@ -183,9 +190,27 @@ Use this if the Energy Dashboard shows negative bars, or days with no usage that
 
 The integration fetches each of those days from Contact again and rewrites every hour of electricity usage, cost and Special Rates, carrying on from the total before the first day, so the totals run on without steps or gaps. A day Contact returns nothing for keeps the usage already recorded for it, and so do the hours after the last one Contact has, so the totals join up with them. Drops in that recorded usage are left out, and so are jumps bigger than any real hour (more than three times Contact's largest hour in the same run, and at least 10 kWh), which older versions could leave after a drop. The first hour of each such stretch may count as none. The notification lists the days kept and how many hours were left out, so you can check those days in the Energy Dashboard.
 
-It makes one request to Contact per day, so a year takes a few minutes. It runs in the background: a notification shows progress and, at the end, says which days were rebuilt. If a day can't be fetched or Contact refuses the password, nothing is changed and the notification says why (naming the day, if a day failed), so you can run it again later. If the first days fail, they may be before your account started: try fewer days.
+It asks Contact for up to 31 days per request (one day per request if Contact isn't answering ranges properly), so even a year takes at most a few minutes. It runs in the background: a notification shows progress and, at the end, says which days were rebuilt. If a day can't be fetched or Contact refuses the password, nothing is changed and the notification says why (naming the day, if a day failed), so you can run it again later. If the first days fail, they may be before your account started: try fewer days.
 
 Gas isn't rebuilt: every update already rewrites the last 24 months of gas.
+
+### Sensors
+
+The **Contact Energy** device has these sensors. The ones marked *bill* are read from your bill and haven't been confirmed on every plan yet: please open an issue if one looks wrong.
+
+| Sensor | Shows |
+| --- | --- |
+| Peak rate | Your peak (or only) rate, in dollars per kWh (*bill*). Its `source` attribute says `bill` or `override` |
+| Off-peak rate | Your off-peak rate, in dollars per kWh (*bill*), with `source` like Peak rate |
+| Current price | The rate for the hour now: the off-peak rate in your off-peak hours, otherwise the peak rate. Updated on the hour |
+| Daily charge | Your daily (fixed) charge, in dollars per day (*bill*) |
+| Next bill date | When your next bill is due (*bill*) |
+| Next bill amount | The bill amount (*bill*) |
+| History stored | Diagnostic: how many days with electricity usage are recorded, over the last 395 days |
+
+**Off-peak hours** aren't on the bill, so they're worked out from your last 14 days of usage: an hour of the day counts as off-peak if every time you used power in that hour, all of it was charged off-peak. Plans whose off-peak hours change from day to day (for example all day at weekends) therefore show those hours as peak.
+
+The bill is read about once a day. If it can't be read, the sensors keep their last values; they stay available while the usage update is failing, as long as they have a value.
 
 ## Upgrading
 
@@ -243,6 +268,7 @@ Older versions also had a "Contact Energy Usage" sensor with a `total` state cla
 | A notice asks you to sign in to Contact Energy again | Contact refused the saved password, usually because it changed. Enter the current password; history is kept |
 | Log shows "Failed to fetch … usage … HTTP 502" on every update and no new data (2.1.2 or earlier) | Those versions never signed in again after Contact's sign-in expired. Update |
 | Gas shows no data | Turn on **Track gas usage** in **Configure**. See the gas limitation below if it's still empty |
+| A rate, Current price or a bill sensor shows `unknown` | The bill couldn't be read, or its charges were ambiguous (for example two different peak prices, or a price that doesn't look like dollars or cents per kWh), so the integration doesn't guess. Set **Peak rate** / **Off-peak rate** in **Configure**, and please open an issue (without your bill) so the parsing can be fixed |
 | Older days look too low after upgrading from 2.0.1 or earlier | Raise **Days of usage history** in **Configure** (see [Upgrading](#upgrading)) |
 | Negative bars, or missing days, in the Energy Dashboard | Usually history written by an older version. Run [Rebuild history](#rebuild-history) with enough days to reach the oldest one |
 | A repair says "Contact Energy usage for *a date* can't be loaded" | Contact didn't supply that day, so the days after it are waiting (nothing is skipped). It's tried again at the next update or restart, and the repair goes once the day loads. If it stays for a few days, check that day on Contact's website and open an issue |
@@ -258,8 +284,8 @@ Older versions also had a "Contact Energy Usage" sensor with a `total` state cla
 
 ## Roadmap
 
-- [ ] Rates, current price and next bill details from your Contact bill
-- [ ] Fewer requests to Contact when loading history
+- [x] Rates, current price and next bill details from your Contact bill
+- [x] Fewer requests to Contact when loading history
 - [ ] Solar / feed-in (exported energy) tracking
 - [ ] Multi-account support
 

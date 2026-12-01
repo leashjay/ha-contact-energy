@@ -171,20 +171,10 @@ class TestSetup:
     async def test_keeps_updating_with_every_entity_disabled(
         self, hass, client, freezer
     ):
-        """The coordinator only schedules updates while something listens to
-        it, and the hidden sensors were its only listeners: with both
-        disabled, usage stopped updating."""
+        """With no entity listening (as when all are disabled), updates go on."""
         entry = make_entry(hass, options={"enable_gas": True})
-        registry = er.async_get(hass)
-        for fuel in ("electricity", "gas"):
-            registry.async_get_or_create(
-                "sensor",
-                DOMAIN,
-                f"{entry.entry_id}_{fuel}",
-                config_entry=entry,
-                disabled_by=er.RegistryEntryDisabler.USER,
-            )
-        await setup(hass, entry)
+        with patch("custom_components.contact_energy.PLATFORMS", []):
+            await setup(hass, entry)
         await hass.async_block_till_done(wait_background_tasks=True)
         assert hass.states.async_entity_ids("sensor") == []
         client.days.clear()
@@ -242,7 +232,7 @@ class TestSetup:
             assert reg_entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION
             assert reg_entry.translation_key == key
             assert reg_entry.entity_category is EntityCategory.DIAGNOSTIC
-        assert hass.states.async_entity_ids("sensor") == []
+            assert hass.states.get(entity_id) is None
 
     async def test_electricity_sensor(self, hass):
         entry = make_entry(hass)
@@ -272,7 +262,9 @@ class TestSetup:
         assert device.manufacturer == "Contact Energy"
         assert device.entry_type is dr.DeviceEntryType.SERVICE
         entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-        assert len(entities) == 2
+        assert {f"{entry.entry_id}_electricity", f"{entry.entry_id}_gas"} <= {
+            e.unique_id for e in entities
+        }
         assert {e.device_id for e in entities} == {device.id}
 
     async def test_gas_sensor_only_when_gas_is_enabled(self, hass):
@@ -541,10 +533,12 @@ class TestMigration:
         )
         assert registry.async_get(gas_id).unique_id == f"{entry.entry_id}_gas"
         # The same entities are used afterwards: no duplicates.
-        assert sorted(
+        usage = [
             e.entity_id
             for e in er.async_entries_for_config_entry(registry, entry.entry_id)
-        ) == sorted([electricity_id, gas_id])
+            if e.unique_id.endswith(("_electricity", "_gas"))
+        ]
+        assert sorted(usage) == sorted([electricity_id, gas_id])
         assert hass.states.get(electricity_id).state == "0"
 
     async def test_entity_ids_and_user_settings_are_kept(self, hass):
@@ -902,14 +896,10 @@ def test_action_errors_and_issues_are_translated():
     for name, action in actions.items():
         assert set(strings["services"][name]["fields"]) == set(action["fields"])
     assert set(icons["services"]) == set(actions)
-    assert strings["entity"]["sensor"] == {
-        "usage": {"name": "Usage"},
-        "gas_usage": {"name": "Gas usage"},
-    }
-    assert icons["entity"]["sensor"] == {
-        "usage": {"default": "mdi:meter-electric"},
-        "gas_usage": {"default": "mdi:meter-gas"},
-    }
+    assert strings["entity"]["sensor"]["usage"] == {"name": "Usage"}
+    assert strings["entity"]["sensor"]["gas_usage"] == {"name": "Gas usage"}
+    assert icons["entity"]["sensor"]["usage"] == {"default": "mdi:meter-electric"}
+    assert icons["entity"]["sensor"]["gas_usage"] == {"default": "mdi:meter-gas"}
     assert set(strings["exceptions"]) == {
         "not_loaded",
         "already_running",
