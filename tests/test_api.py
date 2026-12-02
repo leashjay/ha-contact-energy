@@ -102,13 +102,28 @@ class TestSignIn:
         assert contact.customer.last_request.headers["session"] == "sess"
         assert contact.customer.last_request.qs == {"fetchaccounts": ["true"]}
 
-    def test_token_and_session_are_not_in_the_repr(self, client, contact):
+    def test_token_session_and_numbers_are_not_in_the_repr(self, client, contact):
         contact.mock.post(LOGIN, json={"token": "t0ken-xyz"})
         contact.mock.post(REFRESH, json={"session": "s3ssion-xyz"})
         text = repr(client.sign_in())
         assert "t0ken-xyz" not in text
         assert "s3ssion-xyz" not in text
-        assert "account_id='1'" in text
+        assert "account_id" not in text
+        assert "contract" not in text
+        assert "issued_at" in text
+
+    @pytest.mark.parametrize("status", [301, 302, 307, 308])
+    def test_a_redirect_is_not_followed(self, client, contact, status):
+        """Following one could send the email and password somewhere else."""
+        elsewhere = contact.mock.post("https://elsewhere.example/login", json={})
+        contact.mock.post(
+            LOGIN,
+            status_code=status,
+            headers={"Location": "https://elsewhere.example/login"},
+        )
+        with pytest.raises(CannotConnect):
+            client.sign_in()
+        assert not elsewhere.called
 
     def test_records_when_the_token_was_issued(self, client, contact):
         before = time.monotonic()
