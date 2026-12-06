@@ -6,6 +6,7 @@ import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.service import async_register_admin_service
 
 from .const import DOMAIN, MAX_USAGE_DAYS
 from .coordinator import ContactEnergyConfigEntry
@@ -24,8 +25,13 @@ REBUILD_HISTORY_SCHEMA = vol.Schema(
 
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
-    """Register the integration's actions."""
-    hass.services.async_register(
+    """Register the integration's actions, for administrators only.
+
+    A rebuild makes up to a year of requests to Contact and rewrites the
+    usage history, so only an administrator can start one.
+    """
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_REBUILD_HISTORY,
         _async_rebuild_history,

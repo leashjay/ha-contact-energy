@@ -198,5 +198,6 @@ class TestStuckDay:
 
         freezer.tick(timedelta(days=11))
         await coordinator._async_update_data()
+        await hass.async_block_till_done(wait_background_tasks=True)
 
         assert issue(hass) is None

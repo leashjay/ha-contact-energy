@@ -131,14 +131,15 @@ class _RangeFetch:
 class Session:
     """Everything a signed-in client knows about the login."""
 
-    # Kept out of repr so a logged or printed Session can't leak them.
+    # Kept out of repr so a logged or printed Session can't leak them (the
+    # account and contract numbers too).
     token: str = field(repr=False)
     # time.monotonic() when the token was issued
     issued_at: float
     session: str = field(repr=False)
-    account_id: str
-    electricity_contract: str
-    gas_contract: str | None
+    account_id: str = field(repr=False)
+    electricity_contract: str = field(repr=False)
+    gas_contract: str | None = field(repr=False)
     # Contact's business partner id, needed for the bill; None if the login
     # didn't give one.
     business_partner: str | None = field(default=None, repr=False)
@@ -416,6 +417,7 @@ class ContactEnergyClient:
                     json={"username": self._email, "password": self._password},
                     headers={"x-api-key": key},
                     timeout=_TIMEOUT,
+                    allow_redirects=False,
                 )
             except requests.RequestException as err:
                 # Only the exception type is logged: its text can include the URL.
@@ -456,6 +458,7 @@ class ContactEnergyClient:
                 json={"username": self._email, "password": self._password},
                 headers={"x-api-key": self._api_key},
                 timeout=_TIMEOUT,
+                allow_redirects=False,
             )
         except requests.RequestException as err:
             _LOGGER.debug("Failed to open a session: %s", type(err).__name__)
@@ -484,6 +487,7 @@ class ContactEnergyClient:
                 f"{URL_BASE}/customer/v2?{urlencode({'fetchAccounts': 'true'})}",
                 headers={"x-api-key": self._api_key, "session": session_id},
                 timeout=_TIMEOUT,
+                allow_redirects=False,
             )
         except requests.RequestException as err:
             _LOGGER.debug("Failed to fetch customer accounts: %s", type(err).__name__)
@@ -672,6 +676,7 @@ class ContactEnergyClient:
             f"{URL_BASE}/usage/v2/{quote(contract_id, safe='')}?{query}",
             headers={"x-api-key": self._api_key, "authorization": token},
             timeout=_TIMEOUT,
+            allow_redirects=False,
         )
 
 

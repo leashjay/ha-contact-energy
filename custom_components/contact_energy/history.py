@@ -96,6 +96,9 @@ class HistoryMixin:
         self._gap_remaining = False
         # Whether the history is being loaded or rebuilt in the background.
         self.history_busy = False
+        # Whether loading the history stopped at a failed request, so the
+        # next successful update starts it again.
+        self._backfill_pending = False
         # The day that stopped the last run of _async_refresh_electricity.
         self._failed_day: date | None = None
         # The day the stuck-day repair issue is shown for, if any.
@@ -138,6 +141,20 @@ class HistoryMixin:
                     return
         finally:
             self.history_busy = False
+
+    @callback
+    def _retry_backfill_if_pending(self) -> None:
+        """After a successful update, load the history again if it stopped part way.
+
+        A failed first load can leave nothing recorded before the recent
+        days, and then there is no gap for the refresh to fill.
+        """
+        if self._backfill_pending and not self.history_busy:
+            self._backfill_pending = False
+            self.history_busy = True
+            self.config_entry.async_create_background_task(
+                self.hass, self.async_load_history(), name=f"{DOMAIN}_usage_backfill"
+            )
 
     @callback
     def async_start_rebuild(self, days: int | None = None) -> None:
@@ -282,7 +299,8 @@ class HistoryMixin:
 
         If the start of the window isn't recorded, every day is refetched: the
         running totals of later days depend on the earlier ones. If a day
-        fails, the days before it are kept and the failure is logged.
+        fails, the days before it are kept, the failure is logged, and the
+        next successful update loads the history again.
 
         Returns True when nothing more is needed: the history was loaded in
         full, there is none to load, or Contact refused the password (Home
@@ -290,6 +308,7 @@ class HistoryMixin:
         already recorded or loading stopped part way, so a refresh should
         catch up on any gap.
         """
+        self._backfill_pending = False
         if self.usage_days <= RECENT_DAYS:
             return True
         async with self._write_lock:
@@ -313,8 +332,9 @@ class HistoryMixin:
             except CannotConnect, NoAccount:
                 _LOGGER.warning(
                     "Loading usage history stopped at a failed request; the missing "
-                    "days will be fetched again later"
+                    "days will be fetched again at the next update"
                 )
+                self._backfill_pending = True
                 done = False
             else:
                 done = True

@@ -11,6 +11,7 @@ import math
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.recorder.models import StatisticData
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
@@ -226,6 +227,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                 )
                 if self.enable_gas:
                     await self._async_refresh_gas_or_warn()
+                self._retry_backfill_if_pending()
                 return ContactEnergyData(
                     bill=await self._async_fetch_bill_or_keep(),
                     offpeak_hours=self._offpeak_hours,
@@ -271,12 +273,14 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         A day that fails stops the run, and the error is raised; nothing is
         skipped, so a day that keeps failing holds up the days after it
         rather than leaving a hole. The days before it are written only if
-        nothing is recorded from the failed day on: otherwise the later,
-        already recorded totals would no longer follow on from them. The one
-        exception is days at the very start of a new account's history
-        (nothing recorded before this run): those that fail before any day
-        succeeds are skipped. If the first few requests all fail, Contact is
-        probably down and the run stops there.
+        nothing is recorded from the failed day on: otherwise they would
+        leave a hole before the recorded days that no later run looks for.
+        The one exception is days at the very start of a new account's
+        history (nothing recorded before this run): those that fail before
+        any day succeeds are skipped. After a few such failures a binary
+        search finds the first day Contact answers for, and the run carries
+        on from there; if none answers, Contact is probably down and the
+        run stops.
 
         Every hour from the first fetched day's midnight is rewritten; a day
         Contact returns nothing for keeps its recorded usage (see
@@ -301,7 +305,8 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         last_day = first_day + timedelta(days=days - 1)
         # Days kept from an earlier run's range request may be out of date.
         await self.hass.async_add_executor_job(self.client.forget_range)
-        for i in range(days):
+        i = 0
+        while i < days:
             day = first_day + timedelta(days=i)
             if i > 0:
                 await asyncio.sleep(REQUEST_SPACING_SECONDS)
@@ -315,7 +320,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                 failure, failed_day = err, day
                 break
             except ContactEnergyError as err:
-                if not fetched_a_day and i + 1 < MAX_FAILURES_BEFORE_STOPPING:
+                if not fetched_a_day:
                     if history_starts_here is None:
                         history_starts_here = (
                             await async_last_recorded_before(
@@ -323,9 +328,29 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
                             )
                             is None
                         )
-                    if history_starts_here:
+                    if history_starts_here and i + 1 < MAX_FAILURES_BEFORE_STOPPING:
                         skipped.append(day)
                         failure = err
+                        i += 1
+                        continue
+                    try:
+                        found = (
+                            await self._async_first_answered_day(
+                                day + timedelta(days=1),
+                                first_day + timedelta(days=days - 1),
+                            )
+                            if history_starts_here
+                            else None
+                        )
+                    except InvalidAuth as auth_err:
+                        failure, failed_day = auth_err, day
+                        break
+                    if found:
+                        skipped.extend(
+                            day + timedelta(days=n) for n in range((found - day).days)
+                        )
+                        failure = err
+                        i = (found - first_day).days
                         continue
                 _LOGGER.debug(
                     "Couldn't fetch usage for %s; it and the days after it will be "
@@ -341,6 +366,7 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
             if not has_usage_data(day_raw):
                 empty_days.add(day)
             self._fetched_stuck_day(day)
+            i += 1
 
         if skipped and fetched_a_day:
             _LOGGER.warning(
@@ -376,6 +402,30 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
             contact_midnight(contact_today() + timedelta(days=2)),
         )
 
+    async def _async_first_answered_day(self, low: date, high: date) -> date | None:
+        """Return the first day from low to high that Contact answers for, if any.
+
+        For a new account whose first days keep failing: days before the
+        account started fail and later ones don't, so a binary search finds
+        where its history starts in a few requests instead of one per day.
+        None if even the last day fails (Contact is probably down then).
+        """
+        found = None
+        while low <= high:
+            middle = low + timedelta(days=(high - low).days // 2)
+            await asyncio.sleep(REQUEST_SPACING_SECONDS)
+            try:
+                await self.hass.async_add_executor_job(
+                    self.client.fetch_hourly_usage, middle
+                )
+            except InvalidAuth:
+                raise
+            except ContactEnergyError:
+                low = middle + timedelta(days=1)
+            else:
+                found, high = middle, middle - timedelta(days=1)
+        return found
+
     async def _async_write_electricity(
         self, points: list[HourlyPoint], days: list[date], empty_days: set[date]
     ) -> None:
@@ -398,6 +448,10 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         actually written, not from a computed window start: points carry their
         own times, and a window start that falls after the first point would
         count those hours twice.
+
+        Hours recorded after the fetched days keep their usage, moved onto
+        the new totals, so filling in part of a gap leaves no step where it
+        meets the recent days already recorded.
         """
         self._note_written(points)
         earliest = min(p.start for p in points)
@@ -431,6 +485,28 @@ class ContactEnergyCoordinator(HistoryMixin, DataUpdateCoordinator[ContactEnergy
         kwh, dollars, offpeak = electricity_statistics(
             points, baselines, first_hour, kept
         )
+        # Hours recorded after the fetched days (the recent days, when an
+        # older stretch is filled in) continue from the totals recorded
+        # before them: move them onto the new totals, so the running totals
+        # carry on without a step.
+        later = await async_recorded_rows(
+            self.hass,
+            _ELECTRICITY_IDS,
+            end,
+            contact_midnight(contact_today() + timedelta(days=2)),
+        )
+        for statistic_id, stats in (
+            (KWH_STATISTIC_ID, kwh),
+            (DOLLAR_STATISTIC_ID, dollars),
+            (OFFPEAK_KWH_STATISTIC_ID, offpeak),
+        ):
+            rows = recorded[statistic_id]
+            old_total = rows[-1][1] if rows else baselines[statistic_id]
+            shift = stats[-1]["sum"] - old_total
+            stats.extend(
+                StatisticData(start=start, sum=total + shift)
+                for start, total in later[statistic_id]
+            )
         kwh_unit = UnitOfEnergy.KILO_WATT_HOUR
         async_publish(
             self.hass, KWH_STATISTIC_ID, "Electricity Usage", kwh_unit, "energy", kwh

@@ -20,8 +20,8 @@ from homeassistant.config_entries import (
     ConfigEntryState,
 )
 from homeassistant.const import STATE_UNAVAILABLE, EntityCategory
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
@@ -754,6 +754,22 @@ def stuck_rebuild() -> Generator[asyncio.Event]:
 
 
 class TestRebuildAction:
+    async def test_only_an_administrator_can_run_it(
+        self, hass, hass_read_only_user, rebuild_days
+    ):
+        await setup(hass, make_entry(hass))
+        rebuild_days.clear()
+
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                DOMAIN,
+                "rebuild_history",
+                {},
+                blocking=True,
+                context=Context(user_id=hass_read_only_user.id),
+            )
+        assert rebuild_days == []
+
     async def test_registered_with_its_description(self, hass):
         await setup(hass, make_entry(hass))
 
