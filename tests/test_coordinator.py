@@ -25,6 +25,7 @@ from custom_components.contact_energy import (
     history as history_module,
 )
 from custom_components.contact_energy.api import (
+    BillDetails,
     CannotConnect,
     ContactEnergyClient,
     InvalidAuth,
@@ -47,6 +48,7 @@ from custom_components.contact_energy.coordinator import (
     usage_days_of,
 )
 from custom_components.contact_energy.history import (
+    contact_today,
     PROGRESS_NOTIFICATION_ID,
     contact_midnight,
 )
@@ -255,6 +257,18 @@ class TestSettings:
 
 @pytest.mark.usefixtures("nz")
 class TestRefreshElectricity:
+    async def test_each_day_is_asked_for_with_the_last_day(self, hass):
+        client = FakeClient()
+        await make_coordinator(hass, client, usage_days=365)._async_update_data()
+        assert client.throughs == [TODAY - timedelta(days=1)] * RECENT_DAYS
+
+    async def test_each_run_forgets_the_last_runs_range(self, hass):
+        client = FakeClient()
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+        assert client.forgets == 2
+
     async def test_fetches_the_last_seven_days_ending_yesterday(self, hass):
         client = FakeClient()
         await make_coordinator(hass, client, usage_days=365)._async_update_data()
@@ -1056,7 +1070,11 @@ class TestBackfill:
             )
 
         assert events == (
-            ["fetch"] * 10 + ["publish"] * 3 + ["fetch"] * RECENT_DAYS + ["publish"] * 3
+            ["fetch"] * 10
+            + ["publish"] * 3
+            + ["fetch"] * RECENT_DAYS
+            + ["publish"] * 3
+            + ["bill"]
         )
 
 
@@ -1066,6 +1084,8 @@ def test_fake_client_matches_the_real_one():
         "ensure_signed_in",
         "fetch_hourly_usage",
         "fetch_gas_usage",
+        "fetch_bill_details",
+        "forget_range",
         "session",
     ):
         assert hasattr(ContactEnergyClient, name)
@@ -1216,9 +1236,13 @@ async def test_real_client_end_to_end(recorder_mock, hass, freezer, requests_moc
     )
 
     def electricity(request, context):
-        day = date.fromisoformat(request.qs["from"][0])
-        assert request.qs["to"] == request.qs["from"]
-        return [hour_point(day, h, "0.5", dollars="0.20") for h in range(24)]
+        first = date.fromisoformat(request.qs["from"][0])
+        last = date.fromisoformat(request.qs["to"][0])
+        return [
+            hour_point(first + timedelta(days=d), h, "0.5", dollars="0.20")
+            for d in range((last - first).days + 1)
+            for h in range(24)
+        ]
 
     def gas(request, context):
         if request.qs["interval"] == ["hourly"]:
@@ -1226,7 +1250,7 @@ async def test_real_client_end_to_end(recorder_mock, hass, freezer, requests_moc
             return None
         return [gas_point("100.0", "2026-09"), gas_point("120.0", "2026-10")]
 
-    requests_mock.post(f"{URL_BASE}/usage/v2/10", json=electricity)
+    usage = requests_mock.post(f"{URL_BASE}/usage/v2/10", json=electricity)
     requests_mock.post(f"{URL_BASE}/usage/v2/20", json=gas)
 
     client = ContactEnergyClient("user@example.com", "pw")
@@ -1238,6 +1262,10 @@ async def test_real_client_end_to_end(recorder_mock, hass, freezer, requests_moc
 
     assert login.call_count == 1
     assert client.session.electricity_contract == "10"
+    # The contract probe, then each refresh asks for its 3 days at once.
+    assert [(r.qs["from"], r.qs["to"]) for r in usage.request_history[1:]] == [
+        (["2026-11-27"], ["2026-11-29"])
+    ] * 2
     kwh = await recorded(hass, KWH_STATISTIC_ID)
     assert len(kwh) == 72
     assert kwh[0][0] == contact_midnight(TODAY - timedelta(days=3))
@@ -1646,6 +1674,8 @@ class MockContact:
         self.tokens = iter(f"tok{n}" for n in range(1, 100))
         self.refused = False
         self.stale_tokens: set[str] = set()
+        # Whether a range is answered with all its days, or only the first.
+        self.ranges = False
         self.login = requests_mock.post(f"{URL_BASE}/login/v2", json=self._login)
         requests_mock.post(f"{URL_BASE}/login/v2/refresh", json={"session": "sess"})
         requests_mock.get(
@@ -1671,8 +1701,20 @@ class MockContact:
         if request.headers["authorization"] in self.stale_tokens:
             context.status_code = 502
             return None
-        day = date.fromisoformat(request.qs["from"][0])
-        return [hour_point(day, h, "1.0") for h in range(24)]
+        first = date.fromisoformat(request.qs["from"][0])
+        last = date.fromisoformat(request.qs["to"][0]) if self.ranges else first
+        return [
+            hour_point(first + timedelta(days=d), h, "1.0")
+            for d in range((last - first).days + 1)
+            for h in range(24)
+        ]
+
+    def usage_requests(self):
+        """(from, to) of each request to the electricity contract, in order."""
+        return [
+            (date.fromisoformat(r.qs["from"][0]), date.fromisoformat(r.qs["to"][0]))
+            for r in self.electricity.request_history
+        ]
 
     def usage_days(self):
         """Days requested from the electricity contract, in order."""
@@ -1710,7 +1752,9 @@ class TestEndToEnd:
         assert len(contact.usage_days()) - first_start == 1 + RECENT_DAYS
         assert await hourly_totals(hass) == [float(n) for n in range(1, 241)]
 
-    async def test_gap_after_an_outage_is_filled(self, hass, contact, freezer):
+    @pytest.mark.parametrize("ranges", [False, True])
+    async def test_gap_after_an_outage_is_filled(self, hass, contact, freezer, ranges):
+        contact.ranges = ranges
         await setup_then_history(real(hass, usage_days=30))
         freezer.tick(timedelta(days=20))
 
@@ -1722,6 +1766,38 @@ class TestEndToEnd:
             hours=23
         )
         assert [v for _, v in rows] == [float(n) for n in range(1, 50 * 24 + 1)]
+
+    async def test_ranges_cut_the_requests(self, hass, contact):
+        contact.ranges = True
+        coordinator = real(hass, usage_days=10)
+
+        await setup_then_history(coordinator)
+
+        assert await hourly_totals(hass) == [float(n) for n in range(1, 241)]
+        yesterday = TODAY - timedelta(days=1)
+        assert contact.usage_requests()[1:] == [
+            (TODAY - timedelta(days=7), yesterday),
+            (TODAY - timedelta(days=10), yesterday),
+        ]
+        assert coordinator.client._use_ranges
+
+    async def test_ranges_not_honoured_fall_back_to_days(self, hass, contact):
+        coordinator = real(hass, usage_days=10)
+
+        await setup_then_history(coordinator)
+
+        assert await hourly_totals(hass) == [float(n) for n in range(1, 241)]
+        yesterday = TODAY - timedelta(days=1)
+        week = [TODAY - timedelta(days=d) for d in range(7, 0, -1)]
+        history = [TODAY - timedelta(days=d) for d in range(10, 0, -1)]
+        # The refresh's range came back with its first day only; the rest of
+        # it, and then the whole backfill, went one day per request.
+        assert contact.usage_requests()[1:] == [
+            (week[0], yesterday),
+            *[(d, d) for d in week[1:]],
+            *[(d, d) for d in history],
+        ]
+        assert not coordinator.client._use_ranges
 
     async def test_usage_retry_after_502_with_an_old_token(self, hass, contact):
         coordinator = real(hass, usage_days=RECENT_DAYS)
@@ -1771,3 +1847,274 @@ async def test_refused_password_after_skipped_days_still_asks_to_sign_in(hass):
             hass, client, usage_days=RECENT_DAYS
         )._async_update_data()
     assert client.days == days[:2]
+
+
+# ---------------------------------------------------------------------------
+# What the sensors show: the bill, off-peak hours and history stored
+# ---------------------------------------------------------------------------
+
+BILL = BillDetails(
+    peak_rate=0.3,
+    offpeak_rate=0.15,
+    daily_charge=2.5,
+    next_bill_date=date(2026, 12, 15),
+    next_bill_amount=180.0,
+)
+
+
+@pytest.mark.usefixtures("nz")
+class TestSensorData:
+    async def test_the_bill_is_fetched_after_usage(self, hass):
+        client = FakeClient(gas=True)
+        client.events = []
+        client.bill = BILL
+        coordinator = make_coordinator(hass, client, usage_days=1, enable_gas=True)
+
+        data = await coordinator._async_update_data()
+
+        assert data.bill == BILL
+        assert client.bill_requests == 1
+        assert client.events == ["fetch", "bill"]
+
+    @pytest.mark.parametrize(
+        "error", [CannotConnect(), NoAccount(), InvalidAuth(), RuntimeError("boom")]
+    )
+    async def test_a_bill_failure_never_fails_the_update(
+        self, hass, caplog, freezer, error
+    ):
+        client = FakeClient()
+        client.hourly = daily(TODAY - timedelta(days=1))
+        client.bill = BILL
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        coordinator.data = await coordinator._async_update_data()
+
+        client.bill = error
+        freezer.tick(timedelta(days=1))
+        data = await coordinator._async_update_data()
+
+        assert client.bill_requests == 2
+        assert data.bill == BILL
+        assert (await recorded(hass, KWH_STATISTIC_ID))[-1][1] == 1.0
+        if not isinstance(error, NoAccount):
+            assert "keeping the last ones" in caplog.text
+        assert "boom" not in caplog.text
+
+    async def test_a_refused_password_for_the_bill_asks_to_sign_in(self, hass):
+        client = FakeClient()
+        client.bill = InvalidAuth()
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        with patch.object(coordinator.config_entry, "async_start_reauth") as reauth:
+            data = await coordinator._async_update_data()
+        reauth.assert_called_once_with(hass)
+        assert data.bill is None
+
+    async def test_the_bill_is_read_at_most_daily(self, hass, freezer):
+        client = FakeClient()
+        client.bill = BILL
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        for _ in range(3):
+            coordinator.data = await coordinator._async_update_data()
+            freezer.tick(timedelta(hours=6))
+        assert client.bill_requests == 1
+        assert coordinator.data.bill == BILL
+        freezer.tick(timedelta(hours=6))
+        await coordinator._async_update_data()
+        assert client.bill_requests == 2
+
+    async def test_a_failing_bill_is_logged_once(self, hass, freezer, caplog):
+        client = FakeClient()
+        client.bill = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        for _ in range(3):
+            coordinator.data = await coordinator._async_update_data()
+            freezer.tick(timedelta(hours=1))
+        client.bill = BILL
+        coordinator.data = await coordinator._async_update_data()
+
+        logged = [
+            (r.levelno, r.getMessage())
+            for r in caplog.records
+            if r.levelno > logging.DEBUG and "ill details" in r.getMessage()
+        ]
+        assert client.bill_requests == 4
+        assert logged == [
+            (
+                logging.WARNING,
+                "Couldn't fetch the bill details (CannotConnect); keeping the last ones",
+            ),
+            (logging.INFO, "Bill details are available again"),
+        ]
+
+    async def test_a_failed_bill_is_tried_again_an_hour_later(self, hass, freezer):
+        client = FakeClient()
+        client.bill = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+        assert client.bill_requests == 1
+        client.bill = BILL
+        freezer.tick(timedelta(hours=1))
+        data = await coordinator._async_update_data()
+        assert (client.bill_requests, data.bill) == (2, BILL)
+
+    async def test_history_stored_is_updated_after_the_backfill(self, hass):
+        client = FakeClient()
+        client.hourly = daily(*days_back(30))
+        coordinator = make_coordinator(hass, client, usage_days=30)
+        coordinator.data = await coordinator._async_update_data()
+        assert coordinator.data.history_days == 7
+        updates = []
+        coordinator.async_add_listener(lambda: updates.append(1))
+
+        await coordinator.async_backfill()
+
+        assert coordinator.data.history_days == 30
+        assert updates
+
+    async def test_history_stored_is_updated_after_a_rebuild(self, hass):
+        client = FakeClient()
+        client.hourly = daily(*days_back(30))
+        coordinator = make_coordinator(hass, client, usage_days=7)
+        coordinator.data = await coordinator._async_update_data()
+        assert coordinator.data.history_days == 7
+        updates = []
+        coordinator.async_add_listener(lambda: updates.append(1))
+
+        await coordinator.async_rebuild(30)
+
+        assert coordinator.data.history_days == 30
+        assert updates
+
+    async def test_the_bill_is_read_while_usage_fails(self, hass):
+        client = FakeClient()
+        client.errors[contact_today() - timedelta(days=1)] = CannotConnect()
+        client.bill = BILL
+        coordinator = make_coordinator(hass, client, usage_days=1)
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert (client.bill_requests, coordinator.data.bill) == (1, BILL)
+
+    async def test_no_bill_request_when_signing_in_fails(self, hass):
+        client = FakeClient()
+        client.errors["sign_in"] = CannotConnect()
+        coordinator = make_coordinator(hass, client, usage_days=1)
+
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+
+        assert client.bill_requests == 0
+
+    async def test_no_bill_until_one_is_read(self, hass):
+        client = FakeClient()
+        client.bill = CannotConnect()
+        data = await make_coordinator(hass, client, usage_days=1)._async_update_data()
+        assert data.bill is None
+
+    async def test_offpeak_hours_come_from_recent_wholly_offpeak_hours(self, hass):
+        client = FakeClient()
+        days = days_back(3)
+        client.hourly = {
+            d: [
+                hour_point(d, 1, "1.0", offpeak="1.0"),
+                hour_point(d, 2, "1.0", offpeak="0.5"),
+                hour_point(d, 3, "1.0", offpeak="1.0" if d != days[0] else "0"),
+                hour_point(d, 9, "1.0"),
+            ]
+            for d in days
+        }
+        data = await make_coordinator(hass, client, usage_days=3)._async_update_data()
+        assert data.offpeak_hours == frozenset({1})
+
+    async def test_old_points_dont_set_offpeak_hours(self, hass):
+        client = FakeClient()
+        old = TODAY - timedelta(days=30)
+        client.hourly = {old: [hour_point(old, 1, "1.0", offpeak="1.0")]}
+        coordinator = make_coordinator(hass, client, usage_days=60)
+        await coordinator._async_refresh_electricity(old, 1)
+        assert coordinator._offpeak_hours == frozenset()
+
+    async def test_hours_without_usage_dont_make_an_hour_peak(self, hass):
+        client = FakeClient()
+        days = days_back(3)
+        client.hourly = {
+            d: [
+                hour_point(
+                    d,
+                    1,
+                    "1.0" if d != days[1] else "0.000",
+                    offpeak="1.0" if d != days[1] else "0.000",
+                ),
+            ]
+            for d in days
+        }
+        data = await make_coordinator(hass, client, usage_days=3)._async_update_data()
+        assert data.offpeak_hours == frozenset({1})
+
+    async def test_offpeak_hours_are_kept_when_nothing_recent_is_written(self, hass):
+        client = FakeClient()
+        day = TODAY - timedelta(days=1)
+        client.hourly = {day: [hour_point(day, 1, "1.0", offpeak="1.0")]}
+        coordinator = make_coordinator(hass, client, usage_days=1)
+        await coordinator._async_update_data()
+        client.hourly = {}
+        data = await coordinator._async_update_data()
+        assert data.offpeak_hours == frozenset({1})
+
+    async def test_history_stored_counts_recorded_and_just_written_days(self, hass):
+        await record_days(
+            hass,
+            TODAY - timedelta(days=500),  # outside the window
+            TODAY - timedelta(days=300),
+            TODAY - timedelta(days=200),
+        )
+        client = FakeClient()
+        client.hourly = daily(*days_back(3))
+        coordinator = make_coordinator(hass, client, usage_days=3)
+
+        data = await coordinator._async_update_data()
+        assert data.history_days == 2 + 3
+        data = await coordinator._async_update_data()
+        assert data.history_days == 2 + 3
+
+    async def test_history_stored_window_edge(self, hass):
+        await record(
+            hass,
+            KWH_STATISTIC_ID,
+            [
+                (
+                    contact_midnight(TODAY - timedelta(days=396)) + timedelta(hours=23),
+                    1.0,
+                ),
+                (contact_midnight(TODAY - timedelta(days=395)), 2.0),
+            ],
+        )
+        data = await make_coordinator(
+            hass, FakeClient(), usage_days=1
+        )._async_update_data()
+        assert data.history_days == 1
+
+    async def test_history_stored_counts_only_days_with_usage(self, hass):
+        client = FakeClient()
+        client.hourly = daily(*days_back(2))
+        coordinator = make_coordinator(hass, client, usage_days=7)
+        coordinator.data = await coordinator._async_update_data()
+        await async_wait_recording_done(hass)
+
+        assert coordinator.data.history_days == 2
+        coordinator._written_days.clear()
+        assert await coordinator._async_history_days() == 2
+
+    async def test_rate_overrides(self, hass):
+        entry = make_entry(hass, options={"peak_rate": "0.31", "offpeak_rate": 0})
+        coordinator = ContactEnergyCoordinator(hass, entry, FakeClient())
+        assert coordinator.peak_rate_override == pytest.approx(0.31)
+        assert coordinator.offpeak_rate_override == 0.0
+
+    @pytest.mark.parametrize("value", [None, "x", -1, float("inf")])
+    async def test_unusable_rate_overrides_are_ignored(self, hass, value):
+        entry = make_entry(hass, options={"peak_rate": value})
+        coordinator = ContactEnergyCoordinator(hass, entry, FakeClient())
+        assert coordinator.peak_rate_override is None
+        assert coordinator.offpeak_rate_override is None
