@@ -674,7 +674,11 @@ class TestRebuild:
             )
 
         assert events == (
-            ["fetch"] * 10 + ["publish"] * 3 + ["fetch"] * RECENT_DAYS + ["publish"] * 3
+            ["fetch"] * 10
+            + ["publish"] * 3
+            + ["fetch"] * RECENT_DAYS
+            + ["publish"] * 3
+            + ["bill"]
         )
 
 

@@ -10,6 +10,9 @@ CONF_ENABLE_GAS = "enable_gas"
 # A single gas price per kWh: entered at setup, and how options stored it
 # before the price schedule (entry version 1.2).
 CONF_GAS_PRICE_PER_KWH = "gas_price_per_kwh"
+# Rates (NZD per kWh) that replace the bill's; absent means use the bill.
+CONF_PEAK_RATE = "peak_rate"
+CONF_OFFPEAK_RATE = "offpeak_rate"
 # The gas price schedule: [{"from": "YYYY-MM-DD", "price": float}], sorted.
 CONF_GAS_PRICES = "gas_prices"
 # "From" date of a price that applies to all gas usage: the setup price and a

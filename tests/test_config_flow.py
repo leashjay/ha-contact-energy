@@ -8,7 +8,12 @@ import pytest
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
-from homeassistant.helpers.selector import DateSelector, SelectSelector, TextSelector
+from homeassistant.helpers.selector import (
+    DateSelector,
+    NumberSelector,
+    SelectSelector,
+    TextSelector,
+)
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.contact_energy.api import (
@@ -583,6 +588,68 @@ class TestOptionsMenu:
         assert "No gas prices set" in result["description_placeholders"]["schedule"]
 
 
+class TestRateOverrides:
+    async def test_fields_suggest_the_current_overrides(self, hass):
+        entry = make_entry(hass, options={"peak_rate": 0.31})
+        fields = schema_fields(await open_options(hass, entry, "settings"))
+
+        assert isinstance(fields["peak_rate"][1], NumberSelector)
+        assert fields["peak_rate"][0].description == {"suggested_value": 0.31}
+        assert fields["offpeak_rate"][0].description == {"suggested_value": None}
+
+    async def test_saving_overrides(self, hass):
+        entry = make_entry(hass, options={"gas_prices": SCHEDULE})
+        result = await open_options(hass, entry, "settings")
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"usage_days": 10, "peak_rate": 0.31, "offpeak_rate": 0},
+        )
+        assert entry.options == {
+            "usage_days": 10,
+            "enable_gas": False,
+            "peak_rate": 0.31,
+            "offpeak_rate": 0,
+            "gas_prices": SCHEDULE,
+        }
+
+    async def test_an_emptied_override_goes_back_to_the_bill(self, hass):
+        entry = make_entry(
+            hass,
+            options={
+                "peak_rate": 0.31,
+                "offpeak_rate": 0.1,
+                "usage_days": 10,
+                "gas_prices": SCHEDULE,
+            },
+        )
+        result = await open_options(hass, entry, "settings")
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {"usage_days": 10, "offpeak_rate": 0.12}
+        )
+        assert entry.options == {
+            "usage_days": 10,
+            "enable_gas": False,
+            "offpeak_rate": 0.12,
+            "gas_prices": SCHEDULE,
+        }
+
+    @pytest.mark.parametrize("rate", [-0.1, 2.5, 30])
+    async def test_rates_outside_0_to_2_dollars_are_refused(self, hass, rate):
+        """30 would be cents typed into a dollars field."""
+        result = await open_options(hass, make_entry(hass), "settings")
+        with pytest.raises(InvalidData):
+            await hass.config_entries.options.async_configure(
+                result["flow_id"], {"peak_rate": rate}
+            )
+
+    async def test_rate_fields_are_dollars_per_kwh(self, hass):
+        fields = schema_fields(await open_options(hass, make_entry(hass), "settings"))
+        for key in ("peak_rate", "offpeak_rate"):
+            config = fields[key][1].config
+            assert (config["min"], config["max"]) == (0, 2)
+            assert config["unit_of_measurement"] == "$/kWh"
+
+
 class TestSettings:
     async def test_defaults_fall_back_to_what_was_entered_at_setup(self, hass):
         result = await open_options(hass, make_entry(hass), "settings")
@@ -590,7 +657,7 @@ class TestSettings:
         assert result["type"] is FlowResultType.FORM
         assert result["step_id"] == "settings"
         fields = schema_fields(result)
-        assert set(fields) == {"usage_days", "enable_gas"}
+        assert set(fields) == {"usage_days", "enable_gas", "peak_rate", "offpeak_rate"}
         assert fields["usage_days"][0].default() == 10
         assert fields["enable_gas"][0].default() is False
 

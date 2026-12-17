@@ -1,6 +1,27 @@
 {
     "entity": {
         "sensor": {
+            "peak_rate": {
+                "default": "mdi:cash"
+            },
+            "offpeak_rate": {
+                "default": "mdi:cash-clock"
+            },
+            "current_price": {
+                "default": "mdi:cash-multiple"
+            },
+            "daily_charge": {
+                "default": "mdi:calendar-today"
+            },
+            "next_bill_date": {
+                "default": "mdi:calendar-clock"
+            },
+            "next_bill_amount": {
+                "default": "mdi:receipt-text"
+            },
+            "history_stored": {
+                "default": "mdi:history"
+            },
             "usage": {
                 "default": "mdi:meter-electric"
             },

@@ -70,12 +70,16 @@
             },
             "settings": {
                 "title": "Settings",
-                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days.",
+                "description": "Days of usage history sets how far back to load. If those days aren't all recorded yet, they load in the background after you save; regular updates refresh the last 7 days. Peak and off-peak rates replace the rates read from your bill for the rate and current price sensors; leave them empty to use the bill's.",
                 "data": {
                     "usage_days": "Days of usage history",
-                    "enable_gas": "Track gas usage"
+                    "enable_gas": "Track gas usage",
+                    "peak_rate": "Peak rate (dollars per kWh)",
+                    "offpeak_rate": "Off-peak rate (dollars per kWh)"
                 },
                 "data_description": {
+                    "peak_rate": "For example 0.30 for 30 cents. Leave empty to use the rate on your bill.",
+                    "offpeak_rate": "For example 0.15 for 15 cents. Leave empty to use the rate on your bill.",
                     "usage_days": "How many days back to load usage for, up to 365. Older days load in the background.",
                     "enable_gas": "Also load monthly gas usage, if your Contact Energy account has gas."
                 }
@@ -106,6 +110,54 @@
     },
     "entity": {
         "sensor": {
+            "peak_rate": {
+                "name": "Peak rate",
+                "state_attributes": {
+                    "source": {
+                        "name": "Source",
+                        "state": {
+                            "bill": "Bill",
+                            "override": "Override"
+                        }
+                    }
+                }
+            },
+            "offpeak_rate": {
+                "name": "Off-peak rate",
+                "state_attributes": {
+                    "source": {
+                        "name": "Source",
+                        "state": {
+                            "bill": "Bill",
+                            "override": "Override"
+                        }
+                    }
+                }
+            },
+            "current_price": {
+                "name": "Current price",
+                "state_attributes": {
+                    "period": {
+                        "name": "Period",
+                        "state": {
+                            "peak": "Peak",
+                            "off_peak": "Off-peak"
+                        }
+                    }
+                }
+            },
+            "daily_charge": {
+                "name": "Daily charge"
+            },
+            "next_bill_date": {
+                "name": "Next bill date"
+            },
+            "next_bill_amount": {
+                "name": "Next bill amount"
+            },
+            "history_stored": {
+                "name": "History stored"
+            },
             "usage": {
                 "name": "Usage"
             },
@@ -134,7 +186,7 @@
     "services": {
         "rebuild_history": {
             "name": "Rebuild history",
-            "description": "Fetches your electricity usage again and rewrites every hour of it, fixing negative bars and gaps left by older versions. Choose enough days to reach the oldest problem: count the days back from today to the first bad day (up to 365). Runs in the background and makes one request to Contact Energy per day; a notification says when it's done. If any day can't be fetched, nothing is changed.",
+            "description": "Fetches your electricity usage again and rewrites every hour of it, fixing negative bars and gaps left by older versions. Choose enough days to reach the oldest problem: count the days back from today to the first bad day (up to 365). Runs in the background and asks Contact Energy for up to 31 days per request; a notification says when it's done. If any day can't be fetched, nothing is changed.",
             "fields": {
                 "days": {
                     "name": "Days",

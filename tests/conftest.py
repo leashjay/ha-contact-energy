@@ -17,7 +17,10 @@ HA_FIXTURES = pytest.mark.usefixtures("recorder_mock", "enable_custom_integratio
 @pytest.fixture(autouse=True)
 def no_request_spacing() -> Generator[None]:
     """Don't wait between usage requests in tests."""
-    with patch(
-        "custom_components.contact_energy.coordinator.REQUEST_SPACING_SECONDS", 0
+    with (
+        patch(
+            "custom_components.contact_energy.coordinator.REQUEST_SPACING_SECONDS", 0
+        ),
+        patch("custom_components.contact_energy.api.REQUEST_SPACING_SECONDS", 0),
     ):
         yield

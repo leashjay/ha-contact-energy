@@ -84,6 +84,9 @@ class HistoryMixin:
             rebuild: bool = False,
         ) -> bool: ...
 
+        async def _async_update_history_stored(self) -> None:
+            """Update the "History stored" sensor, as the coordinator does."""
+
     def _init_history(self) -> None:
         """Set up the history state; called from the coordinator's __init__."""
         # Gap filling stays off for the refresh made during setup, so setup
@@ -182,6 +185,7 @@ class HistoryMixin:
         try:
             async with self._write_lock:
                 await self._async_rebuild(days)
+                await self._async_update_history_stored()
         except asyncio.CancelledError:
             persistent_notification.async_dismiss(self.hass, REBUILD_NOTIFICATION_ID)
             raise
@@ -324,19 +328,22 @@ class HistoryMixin:
                     "Loading usage history stopped: Contact Energy refused the password"
                 )
                 self.config_entry.async_start_reauth(self.hass)
-                return True
+                done = True
             except CannotConnect, NoAccount:
                 _LOGGER.warning(
                     "Loading usage history stopped at a failed request; the missing "
                     "days will be fetched again at the next update"
                 )
                 self._backfill_pending = True
-                return False
+                done = False
+            else:
+                done = True
             finally:
                 persistent_notification.async_dismiss(
                     self.hass, PROGRESS_NOTIFICATION_ID
                 )
-            return True
+            await self._async_update_history_stored()
+            return done
 
     async def _async_history_recorded(self) -> bool:
         """Return whether the start of the configured window is already recorded.

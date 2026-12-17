@@ -177,6 +177,9 @@ class TestStuckDay:
         await coordinator.async_backfill()
 
         await coordinator._async_update_data()
+        # The refresh retries the backfill in the background; let it finish
+        # before the recorder is shut down.
+        await hass.async_block_till_done(wait_background_tasks=True)
 
         assert issue(hass) is not None
 

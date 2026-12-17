@@ -4,7 +4,12 @@ from datetime import date, datetime
 import time
 from zoneinfo import ZoneInfo
 
-from custom_components.contact_energy.api import CannotConnect, NoAccount, Session
+from custom_components.contact_energy.api import (
+    BillDetails,
+    CannotConnect,
+    NoAccount,
+    Session,
+)
 
 NZ = ZoneInfo("Pacific/Auckland")
 
@@ -30,6 +35,11 @@ class FakeClient:
         self.gas_requests: list[tuple[date, date]] = []
         self.sign_in_calls = 0
         self.events: list[str] | None = None
+        # The last day each hourly request said it would ask for.
+        self.throughs: list[date | None] = []
+        self.bill: BillDetails | Exception = BillDetails()
+        self.bill_requests = 0
+        self.forgets = 0
 
     def ensure_signed_in(self) -> Session:
         self.sign_in_calls += 1
@@ -37,8 +47,9 @@ class FakeClient:
             raise self.errors["sign_in"]
         return self.session
 
-    def fetch_hourly_usage(self, day: date) -> list[dict]:
+    def fetch_hourly_usage(self, day: date, through: date | None = None) -> list[dict]:
         self.days.append(day)
+        self.throughs.append(through)
         if self.events is not None:
             self.events.append("fetch")
             time.sleep(0.002)
@@ -48,6 +59,17 @@ class FakeClient:
             self.fail_once.discard(day)
             raise CannotConnect
         return self.hourly.get(day, [])
+
+    def forget_range(self) -> None:
+        self.forgets += 1
+
+    def fetch_bill_details(self) -> BillDetails:
+        self.bill_requests += 1
+        if self.events is not None:
+            self.events.append("bill")
+        if isinstance(self.bill, Exception):
+            raise self.bill
+        return self.bill
 
     def fetch_gas_usage(self, start: date, end: date) -> list[dict]:
         self.gas_requests.append((start, end))
