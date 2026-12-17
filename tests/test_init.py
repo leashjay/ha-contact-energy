@@ -1,7 +1,7 @@
 """Tests for setting up, unloading and migrating the integration."""
 
 import asyncio
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from dataclasses import replace
 from datetime import date, timedelta
 import json
@@ -70,6 +70,19 @@ def use_fake_client(client: FakeClient) -> Generator[list[tuple[str, str]]]:
 
     with patch("custom_components.contact_energy.ContactEnergyClient", build):
         yield made
+
+
+@pytest.fixture(autouse=True)
+async def stop_background_work(
+    recorder_mock, hass: HomeAssistant
+) -> AsyncGenerator[None]:
+    """Unload what a test left loaded, so the history backfill is cancelled
+    before the recorder's executor is shut down."""
+    yield
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is ConfigEntryState.LOADED:
+            await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 def make_entry(
