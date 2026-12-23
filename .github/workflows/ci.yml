@@ -47,6 +47,8 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-test.txt
       - run: pip install -r requirements-test.txt
+      - name: Use the versions Home Assistant pins
+        run: bash scripts/constrain -r requirements-test.txt
       - run: >-
           pytest tests/ -v --tb=short
           --cov=custom_components/contact_energy
