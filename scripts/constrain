@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+
+# Reinstalls the given requirements at the versions Home Assistant pins.
+#
+# pip takes the newest release of anything Home Assistant's own requirements
+# leave open (habluetooth, for one), and a newer release can break the test
+# harness. Home Assistant ships the versions it is tested with in
+# package_constraints.txt, so this installs against that file. Home Assistant
+# has to be installed first:
+#
+#   pip install -r requirements-test.txt
+#   bash scripts/constrain -r requirements-test.txt
+
+set -e
+
+constraints=$(python3 -c 'import pathlib, homeassistant; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')
+
+python3 -m pip install --constraint "$constraints" "$@"

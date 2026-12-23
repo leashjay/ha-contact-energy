@@ -23,6 +23,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install --upgrade pytest-homeassistant-custom-component
+      - name: Use the versions Home Assistant pins
+        run: bash scripts/constrain pytest-homeassistant-custom-component
       - name: Check the newest harness was installed
         # pip falls back to an older harness if the newest needs a newer Python.
         run: |
