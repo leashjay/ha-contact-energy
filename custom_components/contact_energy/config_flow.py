@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import date
 import logging
-import math
+import sys
 from typing import Any
 
 import voluptuous as vol
@@ -56,16 +56,15 @@ _USAGE_DAYS_VALIDATOR = vol.All(int, vol.Range(min=1, max=MAX_USAGE_DAYS))
 
 # 0 means "don't track gas cost" — Contact Energy's API reports no gas cost
 # data, so this is the only way to get a gas cost statistic at all.
-def _finite(value: float) -> float:
-    if not math.isfinite(value):
-        raise vol.Invalid("not a number")
-    return value
-
-
-_GAS_PRICE_VALIDATOR = vol.All(vol.Coerce(float), _finite, vol.Range(min=0))
+# Range refuses NaN, and its max refuses infinity. The frontend can only load a
+# form whose validators it can describe, so a plain function won't do here.
+_GAS_PRICE_VALIDATOR = vol.All(
+    vol.Coerce(float), vol.Range(min=0, max=sys.float_info.max)
+)
 # A price change is a price: "no cost" is removing the change instead.
 _GAS_PRICE_CHANGE_VALIDATOR = vol.All(
-    vol.Coerce(float), _finite, vol.Range(min=0, min_included=False)
+    vol.Coerce(float),
+    vol.Range(min=0, min_included=False, max=sys.float_info.max),
 )
 
 CONF_PRICE = "price"
