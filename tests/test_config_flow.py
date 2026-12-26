@@ -1,6 +1,7 @@
 """Tests for the setup, reauth, reconfigure and options flows."""
 
 from collections.abc import Generator
+from http import HTTPStatus
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +15,7 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     TextSelector,
 )
+from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.contact_energy.api import (
@@ -159,6 +161,18 @@ class TestUserStep:
                 result["flow_id"], {**USER_INPUT, "gas_price_per_kwh": price}
             )
         client_cls.assert_not_called()
+
+    async def test_form_loads_in_the_frontend(self, hass, hass_client):
+        assert await async_setup_component(hass, "config", {})
+        client = await hass_client()
+
+        response = await client.post(
+            "/api/config/config_entries/flow", json={"handler": DOMAIN}
+        )
+
+        assert response.status == HTTPStatus.OK, await response.text()
+        fields = {f["name"]: f for f in (await response.json())["data_schema"]}
+        assert fields["gas_price_per_kwh"]["valueMin"] == 0
 
     async def test_no_gas_price_means_no_schedule(self, hass, client_cls, setup_entry):
         result = await start(hass)
@@ -760,6 +774,25 @@ class TestAddGasPrice:
         result = await open_options(hass, make_entry(hass), "add_gas_price")
         with pytest.raises(InvalidData):
             await hass.config_entries.options.async_configure(result["flow_id"], bad)
+
+    async def test_form_loads_in_the_frontend(self, hass, hass_client):
+        entry = make_entry(hass)
+        assert await async_setup_component(hass, "config", {})
+        client = await hass_client()
+
+        response = await client.post(
+            "/api/config/config_entries/options/flow", json={"handler": entry.entry_id}
+        )
+        assert response.status == HTTPStatus.OK, await response.text()
+        flow_id = (await response.json())["flow_id"]
+        response = await client.post(
+            f"/api/config/config_entries/options/flow/{flow_id}",
+            json={"next_step_id": "add_gas_price"},
+        )
+
+        assert response.status == HTTPStatus.OK, await response.text()
+        fields = {f["name"]: f for f in (await response.json())["data_schema"]}
+        assert fields["price"]["valueMin"] == 0
 
 
 class TestRemoveGasPrice:
